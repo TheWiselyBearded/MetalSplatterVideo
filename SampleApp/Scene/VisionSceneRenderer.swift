@@ -58,13 +58,17 @@ class VisionSceneRenderer {
     // Frame readiness tracking
     private var frameReady = false  // True when current frame is fully loaded and ready to render
 
+    // Frame ready callback (Phase 2 optimization - eliminates polling)
+    var onFrameReady: (() -> Void)?
+
     // Frame update synchronization (non-blocking, async-safe)
     private var isUpdating = false
     private let updateQueue = DispatchQueue(label: "com.metalsplatter.frameUpdate", qos: .userInitiated)
     
-    // GPU synchronization - track pending command buffers
+    // GPU synchronization - track last render command buffer for efficient waiting
     private let gpuSyncQueue = DispatchQueue(label: "com.metalsplatter.gpuSync", qos: .userInitiated)
-    private var pendingCommandBuffers: [MTLCommandBuffer] = []
+    private var lastRenderCommandBuffer: MTLCommandBuffer?
+    private let commandBufferLock = NSLock()
 
     init(_ layerRenderer: LayerRenderer) {
         self.layerRenderer = layerRenderer
@@ -197,28 +201,42 @@ class VisionSceneRenderer {
         frameReady = false
     }
     
-    /// Wait for ALL GPU command buffers to complete before modifying buffers
-    /// This prevents EXC_BAD_ACCESS by ensuring GPU is done with buffers
+    /// Wait for GPU to finish with current display buffer before swapping
+    /// OPTIMIZED: Tracks specific command buffer instead of draining all semaphores
     private func waitForAllGPUWorkToComplete() async {
-        // Wait for all pending command buffers to complete
-        // We do this by waiting for the semaphore to be fully available
-        // and then waiting a bit more to ensure GPU is truly done
+        let syncStartTime = Date()
+
         await withCheckedContinuation { continuation in
             gpuSyncQueue.async {
-                // Wait for all semaphore slots to be available (all renders done)
-                var acquired = 0
-                for _ in 0..<Constants.maxSimultaneousRenders {
-                    let result = self.inFlightSemaphore.wait(timeout: .now() + 2.0)
-                    if result == .success {
-                        acquired += 1
+                // Get the last render command buffer
+                self.commandBufferLock.lock()
+                let bufferToWait = self.lastRenderCommandBuffer
+                self.commandBufferLock.unlock()
+
+                if let buffer = bufferToWait {
+                    // Wait for specific command buffer to complete
+                    // This is MUCH faster than draining all semaphores
+                    buffer.waitUntilCompleted()
+                    let syncDuration = -syncStartTime.timeIntervalSinceNow
+                    Self.log.info("✅ GPU sync: Buffer wait completed in \(String(format: "%.1f", syncDuration * 1000))ms")
+                } else {
+                    // Fallback: No tracked buffer, use conservative semaphore approach
+                    Self.log.warning("⚠️ GPU sync: No tracked buffer, using semaphore fallback")
+                    var acquired = 0
+                    for _ in 0..<Constants.maxSimultaneousRenders {
+                        let result = self.inFlightSemaphore.wait(timeout: .now() + 2.0)
+                        if result == .success {
+                            acquired += 1
+                        }
                     }
+                    for _ in 0..<acquired {
+                        self.inFlightSemaphore.signal()
+                    }
+                    // Reduced safety margin since double-buffering protects us
+                    Thread.sleep(forTimeInterval: 0.05)
+                    let syncDuration = -syncStartTime.timeIntervalSinceNow
+                    Self.log.info("⚠️ GPU sync: Semaphore fallback completed in \(String(format: "%.1f", syncDuration * 1000))ms")
                 }
-                // Release all slots
-                for _ in 0..<acquired {
-                    self.inFlightSemaphore.signal()
-                }
-                // Additional wait to ensure GPU has finished all work
-                Thread.sleep(forTimeInterval: 0.1) // 100ms safety margin
                 continuation.resume()
             }
         }
@@ -345,6 +363,9 @@ class VisionSceneRenderer {
 
             Self.log.info("✅ FRAME READY: \(nextURL.lastPathComponent) (\(manager.currentFrameNumber)/\(manager.frameCount)) | Size: \(String(format: "%.2f", fileSizeMB))MB | Points: \(loading.splatCount) | Reset: \(String(format: "%.3f", resetDuration))s | Read: \(String(format: "%.3f", readDuration))s | Total: \(String(format: "%.3f", totalLoadTime))s | Nav: \(String(format: "%.3f", totalNavTime))s")
             transitionStartTime = nil
+
+            // Notify listeners that frame is ready (Phase 2 optimization)
+            onFrameReady?()
         } catch {
             Self.log.error("❌ FAILED: \(nextURL.lastPathComponent) - \(error.localizedDescription)")
             // Load failed - keep using current display renderer
@@ -504,6 +525,11 @@ class VisionSceneRenderer {
         drawable.encodePresent(commandBuffer: commandBuffer)
 
         commandBuffer.commit()
+
+        // Track this command buffer for efficient GPU sync
+        commandBufferLock.lock()
+        lastRenderCommandBuffer = commandBuffer
+        commandBufferLock.unlock()
 
         frame.endSubmission()
     }

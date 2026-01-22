@@ -105,20 +105,73 @@ class SequenceNavigationManager: ObservableObject {
     }
 
     private func waitForFrameReady() async {
-        // Poll until frame is ready or timeout
-        let startTime = Date()
-        let timeout: TimeInterval = 2.0  // Max 2 seconds
+        // Phase 2 optimization: Callback-based notification with polling fallback
+        // Uses callback when available, falls back to polling if race condition occurs
 
-        while Date().timeIntervalSince(startTime) < timeout {
-            #if os(visionOS)
-            if let renderer = visionRenderer, renderer.isFrameReady {
-                // Add small delay after ready for smooth playback
-                try? await Task.sleep(for: .milliseconds(50))
-                return
-            }
-            #endif
-            try? await Task.sleep(for: .milliseconds(10))  // Poll every 10ms
+        #if os(visionOS)
+        guard let renderer = visionRenderer else { return }
+
+        // Check if already ready (fast path)
+        if renderer.isFrameReady {
+            try? await Task.sleep(for: .milliseconds(50))
+            return
         }
+
+        // Set up callback-based wait with timeout
+        // We use a class to safely track if continuation was resumed
+        final class ContinuationState: @unchecked Sendable {
+            var resumed = false
+            let lock = NSLock()
+
+            func tryResume(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if !resumed {
+                    resumed = true
+                    continuation.resume()
+                    return true
+                }
+                return false
+            }
+        }
+
+        let state = ContinuationState()
+        let startTime = Date()
+        let timeout: TimeInterval = 2.0
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            // Set callback
+            renderer.onFrameReady = { [weak state] in
+                _ = state?.tryResume(continuation)
+            }
+
+            // Start timeout/polling task
+            Task {
+                while Date().timeIntervalSince(startTime) < timeout {
+                    // Check if callback already fired
+                    if state.resumed { return }
+
+                    // Also check isFrameReady in case callback was set after frame ready
+                    if renderer.isFrameReady {
+                        _ = state.tryResume(continuation)
+                        return
+                    }
+
+                    // Reduced polling interval since callback should usually fire
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+
+                // Timeout - resume anyway
+                _ = state.tryResume(continuation)
+            }
+        }
+
+        // Clear the callback
+        renderer.onFrameReady = nil
+
+        // Small delay for smooth playback
+        try? await Task.sleep(for: .milliseconds(50))
+        #endif
     }
     
     private func stopAutoPlay() {
