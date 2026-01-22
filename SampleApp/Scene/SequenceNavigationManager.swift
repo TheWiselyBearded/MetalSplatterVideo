@@ -87,19 +87,37 @@ class SequenceNavigationManager: ObservableObject {
     private func startAutoPlay() {
         stopAutoPlay()
         guard visionRenderer != nil else { return }
-        
+
         autoPlayTask = Task {
             while !Task.isCancelled && isAutoPlaying {
-                // Reduced delay - with preloading, frames should be ready quickly
-                // If preloaded, navigation is instant, so we can go much faster
-                try? await Task.sleep(for: .seconds(0.15))
-                guard !Task.isCancelled && isAutoPlaying else { break }
-                
-                // Navigate forward directly instead of calling navigateForward() to avoid nested Tasks
+                // Navigate to next frame
                 #if os(visionOS)
                 await visionRenderer?.navigateSequenceFrame(forward: true)
                 #endif
+
+                guard !Task.isCancelled && isAutoPlaying else { break }
+
+                // Wait for frame to be ready before advancing again
+                // This replaces fixed 150ms delay with adaptive timing
+                await waitForFrameReady()
             }
+        }
+    }
+
+    private func waitForFrameReady() async {
+        // Poll until frame is ready or timeout
+        let startTime = Date()
+        let timeout: TimeInterval = 2.0  // Max 2 seconds
+
+        while Date().timeIntervalSince(startTime) < timeout {
+            #if os(visionOS)
+            if let renderer = visionRenderer, renderer.isFrameReady {
+                // Add small delay after ready for smooth playback
+                try? await Task.sleep(for: .milliseconds(50))
+                return
+            }
+            #endif
+            try? await Task.sleep(for: .milliseconds(10))  // Poll every 10ms
         }
     }
     

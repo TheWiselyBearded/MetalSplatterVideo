@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:loving-neumann}",
+            "name": "Debug SplatConverter",
+            "target": "SplatConverter",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug SplatConverter"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:loving-neumann}",
+            "name": "Release SplatConverter",
+            "target": "SplatConverter",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release SplatConverter"
+        }
+    ]
+}
