@@ -385,7 +385,7 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
             pointCount += 1
             
             // Debug: log first few points to verify dequantization
-            if pointCount <= 5 {
+            if pointCount <= 3 {
                 print("[CompressedPLYSceneReaderStream] Point \(pointCount): position=\(reusablePoint.position), scale=\(reusablePoint.scale), opacity=\(reusablePoint.opacity)")
             }
             
