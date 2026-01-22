@@ -266,7 +266,7 @@ class VisionSceneRenderer {
         isTransitioning = true
         transitionStartTime = Date()
         transitionStartRenderNumber = renderCounter
-        Self.log.info("🔄 TRANSITION START: Frame \(targetFrameIndex + 1)/\(manager.frameCount) | Render #\(self.renderCounter) | Display: Frame \(displayFrameIndex + 1)")
+        Self.log.info("🔄 TRANSITION START: Frame \(targetFrameIndex + 1)/\(manager.frameCount) | Render #\(self.renderCounter) | Display: Frame \(self.displayFrameIndex + 1)")
 
         // Serialize frame updates (non-blocking - don't block render loop)
         let canUpdate = await withCheckedContinuation { continuation in
@@ -460,9 +460,9 @@ class VisionSceneRenderer {
         if let display = displayRenderer, display.splatCount > 0 {
             renderer = display
             if isTransitioning {
-                Self.log.info("🔄 RENDER #\(renderNumber): Frame \(displayFrameIndex + 1) (\(display.splatCount) pts) | Loading next frame...")
+                Self.log.info("🔄 RENDER #\(renderNumber): Frame \(self.displayFrameIndex + 1) (\(display.splatCount) pts) | Loading next frame...")
             } else {
-                Self.log.info("✅ RENDER #\(renderNumber): Frame \(displayFrameIndex + 1) (\(display.splatCount) pts)")
+                Self.log.info("✅ RENDER #\(renderNumber): Frame \(self.displayFrameIndex + 1) (\(display.splatCount) pts)")
             }
         } else if let model = modelRenderer as? SplatRenderer, model.splatCount > 0 {
             // Fallback for non-sequence models
@@ -494,7 +494,7 @@ class VisionSceneRenderer {
                                       to: commandBuffer)
             
             // DOUBLE BUFFERING: Render succeeded - displayRenderer is always safe
-            Self.log.info("✓ RENDER #\(renderNumber): Completed | Frame \(displayFrameIndex + 1) | Points: \(renderer.splatCount)")
+            Self.log.info("✓ RENDER #\(renderNumber): Completed | Frame \(self.displayFrameIndex + 1) | Points: \(renderer.splatCount)")
         } catch {
             Self.log.error("❌ RENDER #\(renderNumber): Failed - \(error.localizedDescription)")
             // With double-buffering, displayRenderer should always be valid
