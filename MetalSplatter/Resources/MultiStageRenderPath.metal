@@ -28,6 +28,7 @@ vertex FragmentIn multiStageSplatVertexShader(uint vertexID [[vertex_id]],
                                               uint instanceID [[instance_id]],
                                               ushort amplificationID [[amplification_id]],
                                               constant Splat* splatArray [[ buffer(BufferIndexSplat) ]],
+                                              constant Splat* splatArrayNext [[ buffer(BufferIndexSplatNext) ]],
                                               constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]]) {
     Uniforms uniforms = uniformsArray.uniforms[min(int(amplificationID), kMaxViewCount)];
 
@@ -38,7 +39,13 @@ vertex FragmentIn multiStageSplatVertexShader(uint vertexID [[vertex_id]],
         return out;
     }
 
-    Splat splat = splatArray[splatID];
+    Splat splat;
+    if (uniforms.useInterpolation && splatArrayNext != nullptr) {
+        // Interpolate between current and next frame
+        splat = interpolateSplat(splatArray[splatID], splatArrayNext[splatID], uniforms.interpolationFactor);
+    } else {
+        splat = splatArray[splatID];
+    }
 
     return splatVertex(splat, uniforms, vertexID % 4);
 }

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import os
 
 #if os(visionOS)
 import CompositorServices
@@ -11,30 +12,55 @@ typealias MetalKitRendererType = MetalKitSceneRenderer
 
 protocol SequenceNavigable {
     func navigateSequenceFrame(forward: Bool) async
+    func setInterpolation(lowerFrame: Int, upperFrame: Int, t: Float) async
+    func prefetchFrames(_ frameIndices: [Int]) async
+    var sequenceFrameCount: Int { get }
+    var currentFrame: Int { get }
 }
 
 #if os(visionOS)
-extension VisionSceneRenderer: SequenceNavigable {}
+extension VisionSceneRenderer: SequenceNavigable {
+    var sequenceFrameCount: Int {
+        sequenceManager?.frameCount ?? 0
+    }
+    var currentFrame: Int {
+        currentKeyframeIndex
+    }
+}
 #endif
 
 #if os(iOS) || os(macOS)
-extension MetalKitSceneRenderer: SequenceNavigable {}
+extension MetalKitSceneRenderer: SequenceNavigable {
+    var sequenceFrameCount: Int {
+        sequenceManager?.frameCount ?? 0
+    }
+    var currentFrame: Int {
+        currentKeyframeIndex
+    }
+}
 #endif
 
 @MainActor
 class SequenceNavigationManager: ObservableObject {
     static let shared = SequenceNavigationManager()
-    
+
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier!,
+                                    category: "SequenceNavigationManager")
+
     @Published var isAutoPlaying = false
     @Published var shouldShowControls = false
-    
+
+    /// Playback speed: frames per second for smooth interpolation
+    @Published var playbackFPS: Float = 30.0
+
     #if os(visionOS)
     private var visionRenderer: VisionSceneRenderer?
     private var autoPlayTask: Task<Void, Never>?
     #endif
-    
+
     #if os(iOS) || os(macOS)
     private var metalKitRenderer: MetalKitSceneRenderer?
+    private var autoPlayTask: Task<Void, Never>?
     #endif
     
     #if os(visionOS)
@@ -74,7 +100,6 @@ class SequenceNavigationManager: ObservableObject {
         }
     }
     
-    #if os(visionOS)
     func toggleAutoPlay() {
         isAutoPlaying.toggle()
         if isAutoPlaying {
@@ -83,101 +108,87 @@ class SequenceNavigationManager: ObservableObject {
             stopAutoPlay()
         }
     }
-    
+
     private func startAutoPlay() {
         stopAutoPlay()
-        guard visionRenderer != nil else { return }
-
-        autoPlayTask = Task {
-            while !Task.isCancelled && isAutoPlaying {
-                // Navigate to next frame
-                #if os(visionOS)
-                await visionRenderer?.navigateSequenceFrame(forward: true)
-                #endif
-
-                guard !Task.isCancelled && isAutoPlaying else { break }
-
-                // Wait for frame to be ready before advancing again
-                // This replaces fixed 150ms delay with adaptive timing
-                await waitForFrameReady()
-            }
-        }
-    }
-
-    private func waitForFrameReady() async {
-        // Phase 2 optimization: Callback-based notification with polling fallback
-        // Uses callback when available, falls back to polling if race condition occurs
 
         #if os(visionOS)
         guard let renderer = visionRenderer else { return }
+        let frameCount = renderer.sequenceFrameCount
+        guard frameCount > 1 else { return }
 
-        // Check if already ready (fast path)
-        if renderer.isFrameReady {
-            try? await Task.sleep(for: .milliseconds(50))
-            return
+        autoPlayTask = Task {
+            // Preload first few frames before starting playback
+            Self.log.info("⏳ Preloading initial keyframes...")
+            await renderer.prefetchFrames([0, 1, 2])
+            try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms to let prefetch start
+
+            await runContinuousPlayback(renderer: renderer, frameCount: frameCount)
         }
+        #endif
 
-        // Set up callback-based wait with timeout
-        // We use a class to safely track if continuation was resumed
-        final class ContinuationState: @unchecked Sendable {
-            var resumed = false
-            let lock = NSLock()
+        #if os(iOS) || os(macOS)
+        guard let renderer = metalKitRenderer else { return }
+        let frameCount = renderer.sequenceFrameCount
+        guard frameCount > 1 else { return }
 
-            func tryResume(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if !resumed {
-                    resumed = true
-                    continuation.resume()
-                    return true
-                }
-                return false
-            }
+        autoPlayTask = Task {
+            // Preload first few frames before starting playback
+            Self.log.info("⏳ Preloading initial keyframes...")
+            await renderer.prefetchFrames([0, 1, 2])
+            try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms to let prefetch start
+
+            await runContinuousPlayback(renderer: renderer, frameCount: frameCount)
         }
-
-        let state = ContinuationState()
-        let startTime = Date()
-        let timeout: TimeInterval = 2.0
-
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            // Set callback
-            renderer.onFrameReady = { [weak state] in
-                _ = state?.tryResume(continuation)
-            }
-
-            // Start timeout/polling task
-            Task {
-                while Date().timeIntervalSince(startTime) < timeout {
-                    // Check if callback already fired
-                    if state.resumed { return }
-
-                    // Also check isFrameReady in case callback was set after frame ready
-                    if renderer.isFrameReady {
-                        _ = state.tryResume(continuation)
-                        return
-                    }
-
-                    // Reduced polling interval since callback should usually fire
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-
-                // Timeout - resume anyway
-                _ = state.tryResume(continuation)
-            }
-        }
-
-        // Clear the callback
-        renderer.onFrameReady = nil
-
-        // Small delay for smooth playback
-        try? await Task.sleep(for: .milliseconds(50))
         #endif
     }
-    
+
+    /// Continuous time-based playback with smooth interpolation (gsplay-style)
+    private func runContinuousPlayback(renderer: SequenceNavigable, frameCount: Int) async {
+        Self.log.info("🎬 Starting continuous playback: \(frameCount) frames at \(self.playbackFPS) FPS")
+
+        var playbackTime: Float = Float(renderer.currentFrame)  // Start at current frame
+        var lastUpdateTime = Date()
+
+        // Target update interval (~60Hz for smooth interpolation)
+        let updateInterval: UInt64 = 16_000_000  // 16ms in nanoseconds
+
+        while !Task.isCancelled && isAutoPlaying {
+            let now = Date()
+            let deltaTime = Float(now.timeIntervalSince(lastUpdateTime))
+            lastUpdateTime = now
+
+            // Advance playback time based on FPS setting
+            playbackTime += deltaTime * playbackFPS
+
+            // Wrap around for looping
+            while playbackTime >= Float(frameCount) {
+                playbackTime -= Float(frameCount)
+            }
+
+            // Calculate which two keyframes to interpolate between
+            let lowerFrame = Int(playbackTime) % frameCount
+            let upperFrame = (lowerFrame + 1) % frameCount
+            let t = playbackTime - Float(lowerFrame)
+
+            // Set interpolation state on the renderer (non-blocking)
+            await renderer.setInterpolation(lowerFrame: lowerFrame, upperFrame: upperFrame, t: t)
+
+            // Prefetch frames ahead in background (look-ahead prefetching)
+            let prefetch1 = (upperFrame + 1) % frameCount
+            let prefetch2 = (prefetch1 + 1) % frameCount
+            await renderer.prefetchFrames([prefetch1, prefetch2])
+
+            // Wait for next update cycle
+            try? await Task.sleep(nanoseconds: updateInterval)
+        }
+
+        Self.log.info("⏹️ Stopped continuous playback")
+    }
+
     private func stopAutoPlay() {
         autoPlayTask?.cancel()
         autoPlayTask = nil
     }
-    #endif
 }
 

@@ -27,32 +27,31 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
 
     var drawableSize: CGSize = .zero
     
-    // Sequence management - DOUBLE BUFFERING (gsplay-style)
-    // Two separate renderer instances to eliminate race conditions:
-    // - displayRenderer: currently displayed, NEVER modified during render
-    // - loadingRenderer: where new frames load into
-    // When load completes, we SWAP the references
-    private var sequenceManager: SplatSequenceManager?
-    private var displayRenderer: SplatRenderer?   // Safe to render - never modified during display
-    private var loadingRenderer: SplatRenderer?   // Being loaded into - never rendered during load
-    private var displayFrameIndex: Int = -1       // Which frame is in displayRenderer
+    // Sequence management - KEYFRAME CACHE (gsplay-style interpolation)
+    // LRU cache of loaded keyframes for smooth interpolation between frames
+    var sequenceManager: SplatSequenceManager?
+    private var keyframeCache: [Int: SplatRenderer] = [:]  // frameIndex → loaded renderer
+    private var keyframeLRU: [Int] = []  // LRU order: oldest first
+    private let maxKeyframeCacheSize = 4  // gsplay uses 4-frame cache
 
-    // Transition state
-    private var isTransitioning = false
-    private var transitionStartTime: Date?
+    // Interpolation state (internal for protocol access)
+    var currentKeyframeIndex: Int = 0   // Lower frame for interpolation
+    var nextKeyframeIndex: Int = 0      // Upper frame for interpolation
+    var interpolationFactor: Float = 0.0  // t ∈ [0, 1] between frames
+
+    private var isNavigating = false
 
     // Render tracking for debugging
     private var renderCounter: UInt64 = 0
-    private var transitionStartRenderNumber: UInt64 = 0
 
     // Frame readiness tracking
-    private var frameReady = false  // True when current frame is fully loaded and ready to render
+    private var frameReady = false
 
-    // Frame update synchronization (non-blocking, async-safe)
-    private var isUpdating = false
-    private let updateQueue = DispatchQueue(label: "com.metalsplatter.frameUpdate", qos: .userInitiated)
+    // Frame loading synchronization - track which frames are currently being loaded
+    private var framesBeingLoaded: Set<Int> = []
+    private let loadingLock = NSLock()
 
-    // GPU synchronization - track last render command buffer for efficient waiting
+    // GPU synchronization
     private let gpuSyncQueue = DispatchQueue(label: "com.metalsplatter.gpuSync", qos: .userInitiated)
     private var lastRenderCommandBuffer: MTLCommandBuffer?
     private let commandBufferLock = NSLock()
@@ -97,29 +96,15 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             let manager = try SplatSequenceManager(directoryURL: directoryURL)
             self.sequenceManager = manager
 
-            // DOUBLE BUFFERING: Create TWO renderer instances
-            let display = try await SplatRenderer(device: device,
-                                                  colorFormat: metalKitView.colorPixelFormat,
-                                                  depthFormat: metalKitView.depthStencilPixelFormat,
-                                                  sampleCount: metalKitView.sampleCount,
-                                                  maxViewCount: 1,
-                                                  maxSimultaneousRenders: Constants.maxSimultaneousRenders)
-            let loading = try await SplatRenderer(device: device,
-                                                  colorFormat: metalKitView.colorPixelFormat,
-                                                  depthFormat: metalKitView.depthStencilPixelFormat,
-                                                  sampleCount: metalKitView.sampleCount,
-                                                  maxViewCount: 1,
-                                                  maxSimultaneousRenders: Constants.maxSimultaneousRenders)
-            self.displayRenderer = display
-            self.loadingRenderer = loading
+            // Load the first keyframe into cache
+            try await loadKeyframeIntoCache(frameIndex: 0)
 
-            // Load the first frame into display renderer
-            if let firstURL = manager.currentFileURL {
-                try await display.read(from: firstURL)
-                displayFrameIndex = 0
-                frameReady = true
-                modelRenderer = display
-            }
+            // Set initial state
+            currentKeyframeIndex = 0
+            nextKeyframeIndex = 0
+            interpolationFactor = 0.0
+            frameReady = true
+            modelRenderer = keyframeCache[0]
 
             // Register for keyboard navigation
             Task { @MainActor in
@@ -130,29 +115,15 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             let manager = try SplatSequenceManager(directoryURL: directoryURL, forceCompressedFormat: true)
             self.sequenceManager = manager
 
-            // DOUBLE BUFFERING: Create TWO renderer instances
-            let display = try await SplatRenderer(device: device,
-                                                  colorFormat: metalKitView.colorPixelFormat,
-                                                  depthFormat: metalKitView.depthStencilPixelFormat,
-                                                  sampleCount: metalKitView.sampleCount,
-                                                  maxViewCount: 1,
-                                                  maxSimultaneousRenders: Constants.maxSimultaneousRenders)
-            let loading = try await SplatRenderer(device: device,
-                                                  colorFormat: metalKitView.colorPixelFormat,
-                                                  depthFormat: metalKitView.depthStencilPixelFormat,
-                                                  sampleCount: metalKitView.sampleCount,
-                                                  maxViewCount: 1,
-                                                  maxSimultaneousRenders: Constants.maxSimultaneousRenders)
-            self.displayRenderer = display
-            self.loadingRenderer = loading
+            // Load the first keyframe into cache
+            try await loadKeyframeIntoCache(frameIndex: 0)
 
-            // Load the first frame into display renderer
-            if let firstURL = manager.currentFileURL {
-                try await display.read(from: firstURL)
-                displayFrameIndex = 0
-                frameReady = true
-                modelRenderer = display
-            }
+            // Set initial state
+            currentKeyframeIndex = 0
+            nextKeyframeIndex = 0
+            interpolationFactor = 0.0
+            frameReady = true
+            modelRenderer = keyframeCache[0]
 
             // Register for keyboard navigation
             Task { @MainActor in
@@ -172,171 +143,239 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     
     private func stopSequence() {
         sequenceManager = nil
-        displayRenderer = nil
-        loadingRenderer = nil
-        displayFrameIndex = -1
-        isTransitioning = false
-        transitionStartTime = nil
+        keyframeCache.removeAll()
+        keyframeLRU.removeAll()
+        currentKeyframeIndex = 0
+        nextKeyframeIndex = 0
+        interpolationFactor = 0.0
         frameReady = false
     }
-    
-    /// Wait for GPU to finish with current display buffer before swapping
-    /// OPTIMIZED: Tracks specific command buffer instead of draining all semaphores
-    private func waitForAllGPUWorkToComplete() async {
-        let syncStartTime = Date()
 
+    /// Load a keyframe into the cache
+    private func loadKeyframeIntoCache(frameIndex: Int) async throws {
+        guard let manager = sequenceManager else { return }
+
+        // Check if already cached
+        if keyframeCache[frameIndex] != nil {
+            // Update LRU: move to end (most recently used)
+            keyframeLRU.removeAll { $0 == frameIndex }
+            keyframeLRU.append(frameIndex)
+            return
+        }
+
+        // Evict oldest if cache is full
+        if keyframeCache.count >= maxKeyframeCacheSize {
+            evictOldestKeyframe()
+        }
+
+        // Create new renderer for this keyframe
+        let renderer = try SplatRenderer(device: device,
+                                        colorFormat: metalKitView.colorPixelFormat,
+                                        depthFormat: metalKitView.depthStencilPixelFormat,
+                                        sampleCount: metalKitView.sampleCount,
+                                        maxViewCount: 1,
+                                        maxSimultaneousRenders: Constants.maxSimultaneousRenders)
+
+        // Get the URL for this frame
+        let allURLs = manager.allFileURLs
+        guard frameIndex < allURLs.count else {
+            Self.log.error("Frame index \(frameIndex) out of bounds (count: \(allURLs.count))")
+            return
+        }
+
+        let url = allURLs[frameIndex]
+        Self.log.info("📦 Loading keyframe \(frameIndex) into cache: \(url.lastPathComponent)")
+
+        try await renderer.read(from: url)
+
+        // Add to cache
+        keyframeCache[frameIndex] = renderer
+        keyframeLRU.append(frameIndex)
+
+        Self.log.info("✅ Cached keyframe \(frameIndex) (\(renderer.splatCount) points) | Cache size: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
+    }
+
+    /// Evict the oldest keyframe from the cache
+    private func evictOldestKeyframe() {
+        guard !keyframeLRU.isEmpty else { return }
+
+        // Don't evict frames currently being rendered
+        let protectedIndices = Set([currentKeyframeIndex, nextKeyframeIndex])
+
+        // Find oldest unprotected frame
+        for (i, frameIndex) in keyframeLRU.enumerated() {
+            if !protectedIndices.contains(frameIndex) {
+                keyframeLRU.remove(at: i)
+                keyframeCache.removeValue(forKey: frameIndex)
+                Self.log.info("🗑️ Evicted keyframe \(frameIndex) from cache")
+                return
+            }
+        }
+
+        // If all frames are protected, evict the oldest anyway
+        let oldestIndex = keyframeLRU.removeFirst()
+        keyframeCache.removeValue(forKey: oldestIndex)
+        Self.log.warning("⚠️ Force-evicted protected keyframe \(oldestIndex)")
+    }
+
+    /// Light-weight GPU sync for interpolation state changes
+    private func waitForGPUSync() async {
         await withCheckedContinuation { continuation in
             gpuSyncQueue.async {
-                // Get the last render command buffer
                 self.commandBufferLock.lock()
-                let bufferToWait = self.lastRenderCommandBuffer
+                let buffer = self.lastRenderCommandBuffer
                 self.commandBufferLock.unlock()
 
-                if let buffer = bufferToWait {
-                    // Wait for specific command buffer to complete
-                    // This is MUCH faster than draining all semaphores
-                    buffer.waitUntilCompleted()
-                    let syncDuration = -syncStartTime.timeIntervalSinceNow
-                    Self.log.info("✅ GPU sync: Buffer wait completed in \(String(format: "%.1f", syncDuration * 1000))ms")
-                } else {
-                    // Fallback: No tracked buffer, use conservative semaphore approach
-                    Self.log.warning("⚠️ GPU sync: No tracked buffer, using semaphore fallback")
-                    var acquired = 0
-                    for _ in 0..<Constants.maxSimultaneousRenders {
-                        let result = self.inFlightSemaphore.wait(timeout: .now() + 2.0)
-                        if result == .success {
-                            acquired += 1
-                        }
-                    }
-                    for _ in 0..<acquired {
-                        self.inFlightSemaphore.signal()
-                    }
-                    // Reduced safety margin since double-buffering protects us
-                    Thread.sleep(forTimeInterval: 0.05)
-                    let syncDuration = -syncStartTime.timeIntervalSinceNow
-                    Self.log.info("⚠️ GPU sync: Semaphore fallback completed in \(String(format: "%.1f", syncDuration * 1000))ms")
-                }
+                buffer?.waitUntilCompleted()
                 continuation.resume()
             }
         }
     }
-    
-    
+
+
     func navigateSequenceFrame(forward: Bool) async {
+        guard !isNavigating else {
+            Self.log.warning("Navigation already in progress, skipping")
+            return
+        }
+
         guard let manager = sequenceManager else { return }
 
-        // DOUBLE BUFFERING: We need the loading renderer
-        guard let loading = loadingRenderer else {
-            Self.log.error("No loading renderer available")
-            return
-        }
+        isNavigating = true
+        defer { isNavigating = false }
 
-        // Mark transition as starting
-        isTransitioning = true
-        transitionStartTime = Date()
-        transitionStartRenderNumber = renderCounter
+        let navigationStartTime = Date()
+        let frameCount = manager.frameCount
 
+        // Calculate target frame index
+        let targetFrameIndex: Int
         if forward {
-            manager.advanceToNextFrame()
+            targetFrameIndex = (currentKeyframeIndex + 1) % frameCount
         } else {
-            manager.advanceToPreviousFrame()
+            targetFrameIndex = (currentKeyframeIndex - 1 + frameCount) % frameCount
         }
 
-        guard let nextURL = manager.currentFileURL else {
-            Self.log.warning("No URL found for frame")
-            isTransitioning = false
-            transitionStartTime = nil
-            return
-        }
-
-        let targetFrameIndex = manager.currentFrameNumber - 1
-        Self.log.info("🔄 TRANSITION START: Frame \(targetFrameIndex + 1)/\(manager.frameCount) | Render #\(self.renderCounter) | Display: Frame \(displayFrameIndex + 1)")
-
-        // Serialize frame updates (non-blocking - don't block render loop)
-        let canUpdate = await withCheckedContinuation { continuation in
-            updateQueue.async {
-                if self.isUpdating {
-                    continuation.resume(returning: false)
-                } else {
-                    self.isUpdating = true
-                    continuation.resume(returning: true)
-                }
-            }
-        }
-
-        guard canUpdate else {
-            Self.log.warning("Frame update already in progress, skipping")
-            isTransitioning = false
-            transitionStartTime = nil
-            return
-        }
-
-        defer {
-            updateQueue.async {
-                self.isUpdating = false
-            }
-        }
-
-        let loadStartTime = Date()
+        Self.log.info("🔄 NAVIGATION: Frame \(currentKeyframeIndex + 1) → \(targetFrameIndex + 1)/\(frameCount)")
 
         do {
-            // Get file size for logging
-            let fileAttributes = try? FileManager.default.attributesOfItem(atPath: nextURL.path)
-            let fileSize = (fileAttributes?[.size] as? Int64) ?? 0
-            let fileSizeMB = Double(fileSize) / (1024.0 * 1024.0)
-
-            // DOUBLE BUFFERING: Load into loadingRenderer (NOT displayRenderer)
-            // This is safe because displayRenderer is never modified during render
-            // No GPU sync needed here - we're loading into a separate buffer!
-
-            // Reset and pre-allocate the loading buffer
-            let resetStartTime = Date()
-            let estimatedPointCount = displayRenderer?.splatCount ?? 2_000_000
-            loading.resetAndPrepareForNewFrame(expectedPointCount: max(estimatedPointCount * 2, 2_000_000))
-            let resetDuration = -resetStartTime.timeIntervalSinceNow
-
-            let readStartTime = Date()
-            try await loading.read(from: nextURL)
-            let readDuration = -readStartTime.timeIntervalSinceNow
-
-            // Check if loaded frame is valid
-            guard loading.splatCount > 0 else {
-                Self.log.warning("⚠️ Loaded frame has no points - keeping current display frame")
-                isTransitioning = false
-                transitionStartTime = nil
-                return
+            // Load target keyframe if not cached
+            if keyframeCache[targetFrameIndex] == nil {
+                Self.log.info("⏳ Loading keyframe \(targetFrameIndex)...")
+                try await loadKeyframeIntoCache(frameIndex: targetFrameIndex)
             }
 
-            // DOUBLE BUFFERING: SWAP the renderers
-            // Now we need to wait for GPU to finish with displayRenderer before swapping
-            Self.log.info("⏳ Waiting for GPU before swap...")
-            await waitForAllGPUWorkToComplete()
+            // Get current camera position from the active keyframe for sorting
+            let currentRenderer = keyframeCache[currentKeyframeIndex]
+            let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
+            let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
 
-            // ATOMIC SWAP: loadingRenderer becomes displayRenderer
-            let oldDisplay = displayRenderer
-            displayRenderer = loading
-            loadingRenderer = oldDisplay
-            displayFrameIndex = targetFrameIndex
-            modelRenderer = displayRenderer  // Update the render reference
+            // Sort the target keyframe for current camera position BEFORE switching
+            // This prevents flickering from unsorted splats on first render
+            if let targetRenderer = keyframeCache[targetFrameIndex] {
+                await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            }
 
-            // Frame is now ready
+            // Also prefetch the next frame for smooth playback
+            let prefetchIndex = forward
+                ? (targetFrameIndex + 1) % frameCount
+                : (targetFrameIndex - 1 + frameCount) % frameCount
+            if keyframeCache[prefetchIndex] == nil {
+                // Load in background without blocking
+                Task {
+                    do {
+                        try await self.loadKeyframeIntoCache(frameIndex: prefetchIndex)
+                    } catch {
+                        Self.log.warning("Prefetch failed for frame \(prefetchIndex): \(error.localizedDescription)")
+                    }
+                }
+            }
+
+            // Wait for GPU to finish with current buffers
+            await waitForGPUSync()
+
+            // Update interpolation state
+            currentKeyframeIndex = targetFrameIndex
+            nextKeyframeIndex = targetFrameIndex
+            interpolationFactor = 0.0
+
+            // Update sequence manager position
+            manager.reset()
+            for _ in 0..<targetFrameIndex {
+                manager.advanceToNextFrame()
+            }
+
             frameReady = true
-            isTransitioning = false
 
-            let totalLoadTime = -loadStartTime.timeIntervalSinceNow
-
-            Self.log.info("✅ FRAME READY: \(nextURL.lastPathComponent) (\(manager.currentFrameNumber)/\(manager.frameCount)) | Size: \(String(format: "%.2f", fileSizeMB))MB | Points: \(loading.splatCount) | Reset: \(String(format: "%.3f", resetDuration))s | Read: \(String(format: "%.3f", readDuration))s | Total: \(String(format: "%.3f", totalLoadTime))s")
-            transitionStartTime = nil
+            let totalNavTime = -navigationStartTime.timeIntervalSinceNow
+            Self.log.info("✅ NAVIGATION COMPLETE: Frame \(targetFrameIndex + 1)/\(frameCount) | Time: \(String(format: "%.3f", totalNavTime))s | Cache: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
         } catch {
-            Self.log.error("❌ FAILED: \(nextURL.lastPathComponent) - \(error.localizedDescription)")
-            // Load failed - keep using current display renderer
-            isTransitioning = false
-            if let transitionStart = transitionStartTime {
-                let transitionDuration = -transitionStart.timeIntervalSinceNow
-                let rendersDuringTransition = self.renderCounter - transitionStartRenderNumber
-                Self.log.info("⚠️ TRANSITION FAILED: Frame \(targetFrameIndex + 1)/\(manager.frameCount) | Duration: \(String(format: "%.3f", transitionDuration))s | Renders during transition: \(rendersDuringTransition)")
+            Self.log.error("❌ NAVIGATION FAILED: \(error.localizedDescription)")
+        }
+    }
+
+    /// Set interpolation between two keyframes (NON-BLOCKING)
+    /// Updates state based on which frames are cached:
+    /// - Both cached: Full interpolation
+    /// - Only lower cached: Show lower frame (no interpolation)
+    /// - Neither cached: Keep current state, trigger prefetch
+    func setInterpolation(lowerFrame: Int, upperFrame: Int, t: Float) async {
+        guard sequenceManager != nil else { return }
+
+        let lowerCached = keyframeCache[lowerFrame] != nil
+        let upperCached = keyframeCache[upperFrame] != nil
+
+        // Trigger prefetch for uncached frames (non-blocking background load)
+        if !lowerCached || !upperCached {
+            await prefetchFrames([lowerFrame, upperFrame])
+        }
+
+        // Update state based on what's available
+        if lowerCached {
+            currentKeyframeIndex = lowerFrame
+            if upperCached {
+                // Both frames ready - enable interpolation
+                nextKeyframeIndex = upperFrame
+                interpolationFactor = max(0, min(1, t))
+            } else {
+                // Only lower frame ready - show it without interpolation
+                nextKeyframeIndex = lowerFrame
+                interpolationFactor = 0.0
             }
-            transitionStartTime = nil
+        }
+        // If neither cached, keep showing whatever was last shown (don't update state)
+    }
+
+    /// Prefetch frames into cache in background (non-blocking)
+    /// Prevents duplicate loading of the same frame
+    func prefetchFrames(_ frameIndices: [Int]) async {
+        guard sequenceManager != nil else { return }
+
+        for frameIndex in frameIndices {
+            // Check if already cached or currently being loaded
+            loadingLock.lock()
+            let alreadyCached = keyframeCache[frameIndex] != nil
+            let alreadyLoading = framesBeingLoaded.contains(frameIndex)
+            if !alreadyCached && !alreadyLoading {
+                framesBeingLoaded.insert(frameIndex)
+            }
+            loadingLock.unlock()
+
+            // Skip if cached or already loading
+            if alreadyCached || alreadyLoading { continue }
+
+            // Load in background without blocking
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
+                } catch {
+                    // Silently ignore prefetch failures
+                }
+                // Remove from loading set when done
+                self.loadingLock.lock()
+                self.framesBeingLoaded.remove(frameIndex)
+                self.loadingLock.unlock()
+            }
         }
     }
 
@@ -400,23 +439,32 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
 
         updateRotation()
 
-        // DOUBLE BUFFERING: Always use displayRenderer - it's NEVER modified during render
-        // This eliminates all race conditions between render and load
+        // KEYFRAME INTERPOLATION: Get the cached keyframes for rendering
         let renderer: SplatRenderer?
-        if let display = displayRenderer, display.splatCount > 0 {
-            renderer = display
-            if isTransitioning {
-                Self.log.info("🔄 RENDER #\(renderNumber): Frame \(displayFrameIndex + 1) (\(display.splatCount) pts) | Loading next frame...")
+        let currentKeyframe = keyframeCache[currentKeyframeIndex]
+        let nextKeyframe = keyframeCache[nextKeyframeIndex]
+
+        if let current = currentKeyframe, current.splatCount > 0 {
+            // Set up interpolation
+            let shouldInterpolate = nextKeyframe != nil && nextKeyframeIndex != currentKeyframeIndex
+
+            // Use the current keyframe renderer directly
+            renderer = current
+            current.useInterpolation = shouldInterpolate
+            current.interpolationFactor = interpolationFactor
+
+            if let next = nextKeyframe, shouldInterpolate {
+                current.splatBufferNext = next.splatMTLBuffer
             } else {
-                Self.log.info("✅ RENDER #\(renderNumber): Frame \(displayFrameIndex + 1) (\(display.splatCount) pts)")
+                current.splatBufferNext = nil
             }
+
+            // Logging removed for performance - was generating ~60 logs/second
         } else if let model = modelRenderer as? SplatRenderer, model.splatCount > 0 {
             // Fallback for non-sequence models
             renderer = model
-            Self.log.info("✅ RENDER #\(renderNumber): Single model (\(model.splatCount) pts)")
         } else {
             // No valid renderer - skip
-            Self.log.info("⏭️ RENDER #\(renderNumber): SKIP - no valid renderer")
             commandBuffer.present(drawable)
             commandBuffer.commit()
             return
@@ -436,12 +484,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
                                 rasterizationRateMap: nil,
                                 renderTargetArrayLength: 0,
                                 to: commandBuffer)
-
-            // DOUBLE BUFFERING: Render succeeded - displayRenderer is always safe
-            Self.log.info("✓ RENDER #\(renderNumber): Completed | Frame \(displayFrameIndex + 1) | Points: \(renderer.splatCount)")
+            // Logging removed for performance
         } catch {
-            Self.log.error("❌ RENDER #\(renderNumber): Failed - \(error.localizedDescription)")
-            // With double-buffering, displayRenderer should always be valid
+            Self.log.error("Render failed: \(error.localizedDescription)")
         }
 
         commandBuffer.present(drawable)

@@ -15,6 +15,11 @@ class SplatSequenceManager {
     var frameCount: Int {
         fileURLs.count
     }
+
+    /// All frame URLs in sequence order (for keyframe caching)
+    var allFileURLs: [URL] {
+        fileURLs
+    }
     
     var currentFrameNumber: Int {
         currentIndex + 1

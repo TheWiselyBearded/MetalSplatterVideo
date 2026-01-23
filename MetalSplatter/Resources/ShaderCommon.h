@@ -11,6 +11,7 @@ enum BufferIndex: int32_t
 {
     BufferIndexUniforms = 0,
     BufferIndexSplat    = 1,
+    BufferIndexSplatNext = 2,  // Second splat buffer for interpolation
 };
 
 typedef struct
@@ -26,6 +27,10 @@ typedef struct
      */
     uint splatCount;
     uint indexedSplatCount;
+
+    // Interpolation support for smooth frame blending
+    float interpolationFactor;  // t ∈ [0, 1], blend between current and next frame
+    uint useInterpolation;      // 0 = disabled, 1 = enabled
 } Uniforms;
 
 typedef struct
