@@ -356,8 +356,17 @@ class VisionSceneRenderer {
             await prefetchFrames([lowerFrame, upperFrame])
         }
 
+        // Get current camera position for sorting new frames
+        let currentRenderer = keyframeCache[currentKeyframeIndex]
+        let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
+        let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
+
         // Update state based on what's available
         if lowerCached {
+            // Sort the frame if we're switching to a different one
+            if lowerFrame != currentKeyframeIndex, let targetRenderer = keyframeCache[lowerFrame] {
+                await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            }
             currentKeyframeIndex = lowerFrame
             if upperCached {
                 // Both frames ready - enable interpolation
@@ -368,8 +377,33 @@ class VisionSceneRenderer {
                 nextKeyframeIndex = lowerFrame
                 interpolationFactor = 0.0
             }
+        } else {
+            // Neither requested frame is cached - find the best available cached frame
+            // This ensures playback shows progress even when loading can't keep up
+            var bestFrame: Int? = nil
+            for cachedFrame in keyframeCache.keys {
+                // Prefer highest cached frame <= lowerFrame (closest to target without going past)
+                if cachedFrame <= lowerFrame {
+                    if bestFrame == nil || cachedFrame > bestFrame! {
+                        bestFrame = cachedFrame
+                    }
+                }
+            }
+            // If no frame <= lowerFrame is cached, use highest cached frame as fallback
+            if bestFrame == nil {
+                bestFrame = keyframeCache.keys.max()
+            }
+
+            if let best = bestFrame, best != currentKeyframeIndex {
+                // Sort the frame before switching to it
+                if let targetRenderer = keyframeCache[best] {
+                    await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+                }
+                currentKeyframeIndex = best
+                nextKeyframeIndex = best
+                interpolationFactor = 0.0
+            }
         }
-        // If neither cached, keep showing whatever was last shown (don't update state)
     }
 
     /// Prefetch frames into cache in background (non-blocking)
