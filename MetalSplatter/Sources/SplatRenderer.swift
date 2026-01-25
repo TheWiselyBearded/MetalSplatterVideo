@@ -49,6 +49,7 @@ public class SplatRenderer {
     enum BufferIndex: NSInteger {
         case uniforms = 0
         case splat    = 1
+        case splatNext = 2  // Second splat buffer for interpolation
     }
 
     // Keep in sync with Shaders.metal : Uniforms
@@ -59,6 +60,10 @@ public class SplatRenderer {
 
         var splatCount: UInt32
         var indexedSplatCount: UInt32
+
+        // Interpolation support for smooth frame blending
+        var interpolationFactor: Float  // t ∈ [0, 1], blend between current and next frame
+        var useInterpolation: UInt32    // 0 = disabled, 1 = enabled
     }
 
     // Keep in sync with Shaders.metal : UniformsArray
@@ -163,12 +168,17 @@ public class SplatRenderer {
     var uniforms: UnsafeMutablePointer<UniformsArray>
 
     // cameraWorldPosition and Forward vectors are the latest mean camera position across all viewports
-    var cameraWorldPosition: SIMD3<Float> = .zero
-    var cameraWorldForward: SIMD3<Float> = .init(x: 0, y: 0, z: -1)
+    public var cameraWorldPosition: SIMD3<Float> = .zero
+    public var cameraWorldForward: SIMD3<Float> = .init(x: 0, y: 0, z: -1)
 
     typealias IndexType = UInt32
     // splatBuffer contains one entry for each gaussian splat
     var splatBuffer: MetalBuffer<Splat>
+
+    /// Public accessor for the splat buffer's underlying MTLBuffer (for interpolation)
+    public var splatMTLBuffer: MTLBuffer {
+        splatBuffer.buffer
+    }
     // splatBufferPrime is a copy of splatBuffer, which is not currenly in use for rendering.
     // We use this for sorting, and when we're done, swap it with splatBuffer.
     // There's a good chance that we'll sometimes end up sorting a splatBuffer still in use for
@@ -177,6 +187,12 @@ public class SplatRenderer {
     var splatBufferPrime: MetalBuffer<Splat>
 
     var indexBuffer: MetalBuffer<UInt32>
+
+    // Interpolation support for smooth frame blending
+    // When interpolating, the shader blends between splatBuffer and splatBufferNext
+    public var splatBufferNext: MTLBuffer?
+    public var interpolationFactor: Float = 0.0  // t ∈ [0, 1]
+    public var useInterpolation: Bool = false
 
     public var splatCount: Int { splatBuffer.count }
 
@@ -419,7 +435,9 @@ public class SplatRenderer {
                                     viewMatrix: viewport.viewMatrix,
                                     screenSize: SIMD2(x: UInt32(viewport.screenSize.x), y: UInt32(viewport.screenSize.y)),
                                     splatCount: splatCount,
-                                    indexedSplatCount: indexedSplatCount)
+                                    indexedSplatCount: indexedSplatCount,
+                                    interpolationFactor: interpolationFactor,
+                                    useInterpolation: (useInterpolation && splatBufferNext != nil) ? 1 : 0)
             self.uniforms.pointee.setUniforms(index: i, uniforms)
         }
 
@@ -565,6 +583,11 @@ public class SplatRenderer {
         renderEncoder.setVertexBuffer(dynamicUniformBuffers, offset: uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
         renderEncoder.setVertexBuffer(splatBuffer.buffer, offset: 0, index: BufferIndex.splat.rawValue)
 
+        // Always bind a buffer at index 2 (Metal requires all declared buffers to be bound)
+        // When interpolating, use the next frame's buffer; otherwise, bind the same buffer (unused)
+        let nextBuffer = (useInterpolation ? splatBufferNext : nil) ?? splatBuffer.buffer
+        renderEncoder.setVertexBuffer(nextBuffer, offset: 0, index: BufferIndex.splatNext.rawValue)
+
         renderEncoder.drawIndexedPrimitives(type: .triangle,
                                             indexCount: indexCount,
                                             indexType: .uint32,
@@ -641,6 +664,70 @@ public class SplatRenderer {
             } catch {
                 // TODO: report error
             }
+        }
+    }
+
+    /// Sort splats for a given camera position and wait for completion
+    /// Use this before displaying a newly loaded frame to prevent flickering
+    public func sortForCamera(position: SIMD3<Float>, forward: SIMD3<Float>) async {
+        guard !sorting else {
+            // Wait for existing sort to complete
+            await waitForSortCompletion()
+            return
+        }
+
+        sorting = true
+        let splatCount = splatBuffer.count
+        guard splatCount > 0 else {
+            sorting = false
+            return
+        }
+
+        // Perform sorting synchronously within this async context
+        if orderAndDepthTempSort.count != splatCount {
+            orderAndDepthTempSort = Array(repeating: SplatIndexAndDepth(index: .max, depth: 0), count: splatCount)
+        }
+
+        if Constants.sortByDistance {
+            for i in 0..<splatCount {
+                orderAndDepthTempSort[i].index = UInt32(i)
+                let splatPosition = splatBuffer.values[i].position.simd
+                orderAndDepthTempSort[i].depth = (splatPosition - position).lengthSquared
+            }
+        } else {
+            for i in 0..<splatCount {
+                orderAndDepthTempSort[i].index = UInt32(i)
+                let splatPosition = splatBuffer.values[i].position.simd
+                orderAndDepthTempSort[i].depth = dot(splatPosition, forward)
+            }
+        }
+
+        orderAndDepthTempSort.sort { $0.depth > $1.depth }
+
+        do {
+            try splatBufferPrime.setCapacity(splatCount)
+            splatBufferPrime.count = 0
+            for newIndex in 0..<orderAndDepthTempSort.count {
+                let oldIndex = Int(orderAndDepthTempSort[newIndex].index)
+                splatBufferPrime.append(splatBuffer, fromIndex: oldIndex)
+            }
+
+            swap(&splatBuffer, &splatBufferPrime)
+        } catch {
+            // Sorting failed
+        }
+
+        // Update camera state for subsequent sorts
+        cameraWorldPosition = position
+        cameraWorldForward = forward.normalized
+
+        sorting = false
+    }
+
+    /// Wait for any in-progress sort to complete
+    private func waitForSortCompletion() async {
+        while sorting {
+            try? await Task.sleep(nanoseconds: 1_000_000)  // 1ms
         }
     }
 }

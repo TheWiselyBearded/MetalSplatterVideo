@@ -36,15 +36,38 @@ class VisionSceneRenderer {
     let arSession: ARKitSession
     let worldTracking: WorldTrackingProvider
     
-    // Sequence management
-    private var sequenceManager: SplatSequenceManager?
+    // Sequence management - KEYFRAME CACHE (gsplay-style interpolation)
+    // LRU cache of loaded keyframes for smooth interpolation between frames
+    // Instead of hard-swapping frames, we interpolate between cached keyframes
+    var sequenceManager: SplatSequenceManager?
+    private var keyframeCache: [Int: SplatRenderer] = [:]  // frameIndex → loaded renderer
+    private var keyframeLRU: [Int] = []  // LRU order: oldest first
+    private let maxKeyframeCacheSize = 4  // gsplay uses 4-frame cache
+
+    // Interpolation state (internal for protocol access)
+    var currentKeyframeIndex: Int = 0   // Lower frame for interpolation
+    var nextKeyframeIndex: Int = 0      // Upper frame for interpolation
+    var interpolationFactor: Float = 0.0  // t ∈ [0, 1] between frames
+
     private var isNavigating = false
-    private var preloadedRenderer: SplatRenderer?
-    private var preloadedFrameIndex: Int = -1
-    
-    // Renderer pool for reuse to avoid expensive buffer allocations
-    private var rendererPool: [SplatRenderer] = []
-    private var expectedPointCount: Int = 0
+
+    // Render tracking for debugging
+    private var renderCounter: UInt64 = 0
+
+    // Frame readiness tracking
+    private var frameReady = false  // True when keyframes are loaded and ready to render
+
+    // Frame ready callback
+    var onFrameReady: (() -> Void)?
+
+    // Frame loading synchronization - track which frames are currently being loaded
+    private var framesBeingLoaded: Set<Int> = []
+    private let loadingLock = NSLock()
+
+    // GPU synchronization - track last render command buffer for efficient waiting
+    private let gpuSyncQueue = DispatchQueue(label: "com.metalsplatter.gpuSync", qos: .userInitiated)
+    private var lastRenderCommandBuffer: MTLCommandBuffer?
+    private let commandBufferLock = NSLock()
 
     init(_ layerRenderer: LayerRenderer) {
         self.layerRenderer = layerRenderer
@@ -61,6 +84,11 @@ class VisionSceneRenderer {
             SequenceNavigationManager.shared.setVisionRenderer(nil)
             SequenceNavigationManager.shared.shouldShowControls = false
         }
+    }
+
+    // Public accessor for frame readiness (used by auto-play to wait for frame loads)
+    var isFrameReady: Bool {
+        return frameReady
     }
 
     func load(_ model: ModelIdentifier?) async throws {
@@ -84,22 +112,17 @@ class VisionSceneRenderer {
         case .gaussianSplatSequence(let directoryURL):
             let manager = try SplatSequenceManager(directoryURL: directoryURL)
             self.sequenceManager = manager
-            
-            // Load the first frame into a new renderer
-            if let firstURL = manager.currentFileURL {
-                let splat = try getOrCreateRenderer()
-                try await splat.read(from: firstURL)
-                modelRenderer = splat
-                
-                // Track expected point count for future pre-allocations
-                expectedPointCount = splat.splatCount
-                
-                // Preload next frame in background
-                Task {
-                    await preloadNextFrame()
-                }
-            }
-            
+
+            // Load the first keyframe into cache
+            try await loadKeyframeIntoCache(frameIndex: 0)
+
+            // Set initial state
+            currentKeyframeIndex = 0
+            nextKeyframeIndex = 0
+            interpolationFactor = 0.0
+            frameReady = true
+            modelRenderer = keyframeCache[0]
+
             // Register for navigation and show control window
             await MainActor.run {
                 SequenceNavigationManager.shared.setVisionRenderer(self)
@@ -109,22 +132,17 @@ class VisionSceneRenderer {
             // Force compressed format - skip detection
             let manager = try SplatSequenceManager(directoryURL: directoryURL, forceCompressedFormat: true)
             self.sequenceManager = manager
-            
-            // Load the first frame into a new renderer
-            if let firstURL = manager.currentFileURL {
-                let splat = try getOrCreateRenderer()
-                try await splat.read(from: firstURL)
-                modelRenderer = splat
-                
-                // Track expected point count for future pre-allocations
-                expectedPointCount = splat.splatCount
-                
-                // Preload next frame in background
-                Task {
-                    await preloadNextFrame()
-                }
-            }
-            
+
+            // Load the first keyframe into cache
+            try await loadKeyframeIntoCache(frameIndex: 0)
+
+            // Set initial state
+            currentKeyframeIndex = 0
+            nextKeyframeIndex = 0
+            interpolationFactor = 0.0
+            frameReady = true
+            modelRenderer = keyframeCache[0]
+
             // Register for navigation and show control window
             await MainActor.run {
                 SequenceNavigationManager.shared.setVisionRenderer(self)
@@ -144,199 +162,280 @@ class VisionSceneRenderer {
     
     private func stopSequence() {
         sequenceManager = nil
-        preloadedRenderer = nil
-        preloadedFrameIndex = -1
-        rendererPool.removeAll()
-        expectedPointCount = 0
+        keyframeCache.removeAll()
+        keyframeLRU.removeAll()
+        currentKeyframeIndex = 0
+        nextKeyframeIndex = 0
+        interpolationFactor = 0.0
+        frameReady = false
     }
-    
-    /// Get or create a renderer from the pool to avoid expensive buffer allocations
-    private func getOrCreateRenderer() throws -> SplatRenderer {
-        if let renderer = rendererPool.popLast() {
-            return renderer
-        }
-        return try SplatRenderer(device: device,
-                                colorFormat: layerRenderer.configuration.colorFormat,
-                                depthFormat: layerRenderer.configuration.depthFormat,
-                                sampleCount: 1,
-                                maxViewCount: layerRenderer.properties.viewCount,
-                                maxSimultaneousRenders: Constants.maxSimultaneousRenders)
-    }
-    
-    /// Return a renderer to the pool for reuse
-    private func returnRendererToPool(_ renderer: SplatRenderer) {
-        // Only keep a small pool (2 renderers) to limit memory usage
-        if rendererPool.count < 2 {
-            rendererPool.append(renderer)
-        }
-    }
-    
-    private func preloadNextFrame() async {
+
+    /// Load a keyframe into the cache
+    private func loadKeyframeIntoCache(frameIndex: Int) async throws {
         guard let manager = sequenceManager else { return }
-        
-        let preloadStartTime = Date()
-        
-        // Calculate next frame index
-        let currentIndex = manager.currentFrameNumber - 1
-        let nextIndex = (currentIndex + 1) % manager.frameCount
-        
-        // Skip if already preloaded
-        guard preloadedFrameIndex != nextIndex else { return }
-        
-        // Get next frame URL
-        let savedIndex = manager.currentFrameNumber - 1
-        manager.advanceToNextFrame()
-        guard let nextURL = manager.currentFileURL else {
-            // Restore index
-            while manager.currentFrameNumber - 1 != savedIndex {
-                manager.advanceToPreviousFrame()
-            }
+
+        // Check if already cached
+        if keyframeCache[frameIndex] != nil {
+            // Update LRU: move to end (most recently used)
+            keyframeLRU.removeAll { $0 == frameIndex }
+            keyframeLRU.append(frameIndex)
             return
         }
-        // Restore current index
-        while manager.currentFrameNumber - 1 != savedIndex {
-            manager.advanceToPreviousFrame()
+
+        // Evict oldest if cache is full
+        if keyframeCache.count >= maxKeyframeCacheSize {
+            evictOldestKeyframe()
         }
-        
-        do {
-            // Get file size for logging
-            let fileAttributes = try? FileManager.default.attributesOfItem(atPath: nextURL.path)
-            let fileSize = (fileAttributes?[.size] as? Int64) ?? 0
-            let fileSizeMB = Double(fileSize) / (1024.0 * 1024.0)
-            
-            let rendererCreateTime = Date()
-            let preloaded = try getOrCreateRenderer()
-            // Pre-allocate buffers if we know the expected point count
-            if expectedPointCount > 0 {
-                preloaded.resetAndPrepareForNewFrame(expectedPointCount: expectedPointCount)
-            } else {
-                preloaded.reset()
-            }
-            let rendererCreateDuration = -rendererCreateTime.timeIntervalSinceNow
-            
-            let readStartTime = Date()
-            try await preloaded.read(from: nextURL)
-            let readDuration = -readStartTime.timeIntervalSinceNow
-            
-            // Update expected point count if this is the first frame or if it changed
-            if expectedPointCount == 0 || abs(preloaded.splatCount - expectedPointCount) > expectedPointCount / 10 {
-                expectedPointCount = preloaded.splatCount
-            }
-            
-            preloadedRenderer = preloaded
-            preloadedFrameIndex = nextIndex
-            
-            let totalTime = -preloadStartTime.timeIntervalSinceNow
-            Self.log.info("🔄 PRELOAD: \(nextURL.lastPathComponent) | Size: \(String(format: "%.2f", fileSizeMB))MB | Create: \(String(format: "%.3f", rendererCreateDuration))s | Read: \(String(format: "%.3f", readDuration))s | Total: \(String(format: "%.3f", totalTime))s")
-        } catch {
-            // Preload failed, will load on demand
-            preloadedRenderer = nil
-            preloadedFrameIndex = -1
-            Self.log.warning("⚠️ PRELOAD FAILED: \(nextURL.lastPathComponent) - \(error.localizedDescription)")
+
+        // Create new renderer for this keyframe
+        let renderer = try SplatRenderer(device: device,
+                                        colorFormat: layerRenderer.configuration.colorFormat,
+                                        depthFormat: layerRenderer.configuration.depthFormat,
+                                        sampleCount: 1,
+                                        maxViewCount: layerRenderer.properties.viewCount,
+                                        maxSimultaneousRenders: Constants.maxSimultaneousRenders)
+
+        // Get the URL for this frame
+        let allURLs = manager.allFileURLs
+        guard frameIndex < allURLs.count else {
+            Self.log.error("Frame index \(frameIndex) out of bounds (count: \(allURLs.count))")
+            return
         }
+
+        let url = allURLs[frameIndex]
+        Self.log.info("📦 Loading keyframe \(frameIndex) into cache: \(url.lastPathComponent)")
+
+        try await renderer.read(from: url)
+
+        // Add to cache
+        keyframeCache[frameIndex] = renderer
+        keyframeLRU.append(frameIndex)
+
+        Self.log.info("✅ Cached keyframe \(frameIndex) (\(renderer.splatCount) points) | Cache size: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
     }
-    
+
+
+    /// Evict the oldest keyframe from the cache
+    private func evictOldestKeyframe() {
+        guard !keyframeLRU.isEmpty else { return }
+
+        // Don't evict frames currently being rendered
+        let protectedIndices = Set([currentKeyframeIndex, nextKeyframeIndex])
+
+        // Find oldest unprotected frame
+        for (i, frameIndex) in keyframeLRU.enumerated() {
+            if !protectedIndices.contains(frameIndex) {
+                keyframeLRU.remove(at: i)
+                keyframeCache.removeValue(forKey: frameIndex)
+                Self.log.info("🗑️ Evicted keyframe \(frameIndex) from cache | Cache size: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
+                return
+            }
+        }
+
+        // If all frames are protected, evict the oldest anyway (shouldn't happen normally)
+        let oldestIndex = keyframeLRU.removeFirst()
+        keyframeCache.removeValue(forKey: oldestIndex)
+        Self.log.warning("⚠️ Force-evicted protected keyframe \(oldestIndex)")
+    }
+
+
     func navigateSequenceFrame(forward: Bool) async {
         // Prevent concurrent navigation calls
         guard !isNavigating else {
             Self.log.warning("Navigation already in progress, skipping")
             return
         }
-        
-        guard let manager = sequenceManager else { 
+
+        guard let manager = sequenceManager else {
             Self.log.warning("No sequence manager available")
-            return 
-        }
-        
-        isNavigating = true
-        defer { isNavigating = false }
-        
-        let navigationStartTime = Date()
-        
-        // Advance frame index
-        if forward {
-            manager.advanceToNextFrame()
-        } else {
-            manager.advanceToPreviousFrame()
-        }
-        
-        guard let nextURL = manager.currentFileURL else {
-            Self.log.warning("No URL found for frame")
             return
         }
-        
-        let currentFrameIndex = manager.currentFrameNumber - 1
-        
-        // Check if we have a preloaded renderer for this frame
-        if let preloaded = preloadedRenderer, preloadedFrameIndex == currentFrameIndex {
-            // Use preloaded renderer - instant swap!
-            let swapTime = Date()
-            
-            // Return old renderer to pool if it exists
-            if let oldRenderer = modelRenderer as? SplatRenderer, oldRenderer !== preloaded {
-                returnRendererToPool(oldRenderer)
+
+        isNavigating = true
+        defer { isNavigating = false }
+
+        let navigationStartTime = Date()
+        let frameCount = manager.frameCount
+
+        // Calculate target frame index
+        let targetFrameIndex: Int
+        if forward {
+            targetFrameIndex = (currentKeyframeIndex + 1) % frameCount
+        } else {
+            targetFrameIndex = (currentKeyframeIndex - 1 + frameCount) % frameCount
+        }
+
+        Self.log.info("🔄 NAVIGATION: Frame \(self.currentKeyframeIndex + 1) → \(targetFrameIndex + 1)/\(frameCount)")
+
+        do {
+            // Load target keyframe if not cached
+            if keyframeCache[targetFrameIndex] == nil {
+                Self.log.info("⏳ Loading keyframe \(targetFrameIndex)...")
+                try await loadKeyframeIntoCache(frameIndex: targetFrameIndex)
             }
-            
-            modelRenderer = preloaded
-            preloadedRenderer = nil
-            preloadedFrameIndex = -1
-            let swapDuration = -swapTime.timeIntervalSinceNow
-            let totalTime = -navigationStartTime.timeIntervalSinceNow
-            
-            Self.log.info("⚡ INSTANT: \(nextURL.lastPathComponent) (\(manager.currentFrameNumber)/\(manager.frameCount)) | Swap: \(String(format: "%.3f", swapDuration))s | Total: \(String(format: "%.3f", totalTime))s")
-            
-            // Preload next frame in background
-            Task {
-                await preloadNextFrame()
+
+            // Get current camera position from the active keyframe for sorting
+            let currentRenderer = keyframeCache[currentKeyframeIndex]
+            let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
+            let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
+
+            // Sort the target keyframe for current camera position BEFORE switching
+            // This prevents flickering from unsorted splats on first render
+            if let targetRenderer = keyframeCache[targetFrameIndex] {
+                await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            }
+
+            // Also prefetch the next frame for smooth playback
+            let prefetchIndex = forward
+                ? (targetFrameIndex + 1) % frameCount
+                : (targetFrameIndex - 1 + frameCount) % frameCount
+            if keyframeCache[prefetchIndex] == nil {
+                // Load in background without blocking
+                Task {
+                    do {
+                        try await self.loadKeyframeIntoCache(frameIndex: prefetchIndex)
+                    } catch {
+                        Self.log.warning("Prefetch failed for frame \(prefetchIndex): \(error.localizedDescription)")
+                    }
+                }
+            }
+
+            // Wait for GPU to finish with current buffers before changing interpolation state
+            await waitForGPUSync()
+
+            // Update interpolation state
+            currentKeyframeIndex = targetFrameIndex
+            nextKeyframeIndex = targetFrameIndex  // Start at pure keyframe (no interpolation)
+            interpolationFactor = 0.0
+
+            // Update sequence manager position
+            manager.reset()
+            for _ in 0..<targetFrameIndex {
+                manager.advanceToNextFrame()
+            }
+
+            frameReady = true
+
+            let totalNavTime = -navigationStartTime.timeIntervalSinceNow
+            Self.log.info("✅ NAVIGATION COMPLETE: Frame \(targetFrameIndex + 1)/\(frameCount) | Time: \(String(format: "%.3f", totalNavTime))s | Cache: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
+
+            // Notify listeners
+            onFrameReady?()
+        } catch {
+            Self.log.error("❌ NAVIGATION FAILED: \(error.localizedDescription)")
+        }
+    }
+
+    /// Light-weight GPU sync for interpolation state changes
+    private func waitForGPUSync() async {
+        await withCheckedContinuation { continuation in
+            gpuSyncQueue.async {
+                self.commandBufferLock.lock()
+                let buffer = self.lastRenderCommandBuffer
+                self.commandBufferLock.unlock()
+
+                buffer?.waitUntilCompleted()
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Set interpolation between two keyframes (NON-BLOCKING)
+    /// Updates state based on which frames are cached:
+    /// - Both cached: Full interpolation
+    /// - Only lower cached: Show lower frame (no interpolation)
+    /// - Neither cached: Keep current state, trigger prefetch
+    func setInterpolation(lowerFrame: Int, upperFrame: Int, t: Float) async {
+        guard sequenceManager != nil else { return }
+
+        let lowerCached = keyframeCache[lowerFrame] != nil
+        let upperCached = keyframeCache[upperFrame] != nil
+
+        // Trigger prefetch for uncached frames (non-blocking background load)
+        if !lowerCached || !upperCached {
+            await prefetchFrames([lowerFrame, upperFrame])
+        }
+
+        // Get current camera position for sorting new frames
+        let currentRenderer = keyframeCache[currentKeyframeIndex]
+        let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
+        let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
+
+        // Update state based on what's available
+        if lowerCached {
+            // Sort the frame if we're switching to a different one
+            if lowerFrame != currentKeyframeIndex, let targetRenderer = keyframeCache[lowerFrame] {
+                await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            }
+            currentKeyframeIndex = lowerFrame
+            if upperCached {
+                // Both frames ready - enable interpolation
+                nextKeyframeIndex = upperFrame
+                interpolationFactor = max(0, min(1, t))
+            } else {
+                // Only lower frame ready - show it without interpolation
+                nextKeyframeIndex = lowerFrame
+                interpolationFactor = 0.0
             }
         } else {
-            // Load on demand
-            let loadStartTime = Date()
-            
-            do {
-                // Get file size for logging
-                let fileAttributes = try? FileManager.default.attributesOfItem(atPath: nextURL.path)
-                let fileSize = (fileAttributes?[.size] as? Int64) ?? 0
-                let fileSizeMB = Double(fileSize) / (1024.0 * 1024.0)
-                
-                let rendererCreateTime = Date()
-                let newSplat = try getOrCreateRenderer()
-                // Pre-allocate buffers if we know the expected point count
-                if expectedPointCount > 0 {
-                    newSplat.resetAndPrepareForNewFrame(expectedPointCount: expectedPointCount)
-                } else {
-                    newSplat.reset()
+            // Neither requested frame is cached - find the best available cached frame
+            // This ensures playback shows progress even when loading can't keep up
+            var bestFrame: Int? = nil
+            for cachedFrame in keyframeCache.keys {
+                // Prefer highest cached frame <= lowerFrame (closest to target without going past)
+                if cachedFrame <= lowerFrame {
+                    if bestFrame == nil || cachedFrame > bestFrame! {
+                        bestFrame = cachedFrame
+                    }
                 }
-                let rendererCreateDuration = -rendererCreateTime.timeIntervalSinceNow
-                
-                let readStartTime = Date()
-                try await newSplat.read(from: nextURL)
-                let readDuration = -readStartTime.timeIntervalSinceNow
-                
-                // Update expected point count if this is the first frame or if it changed
-                if expectedPointCount == 0 || abs(newSplat.splatCount - expectedPointCount) > expectedPointCount / 10 {
-                    expectedPointCount = newSplat.splatCount
+            }
+            // If no frame <= lowerFrame is cached, use highest cached frame as fallback
+            if bestFrame == nil {
+                bestFrame = keyframeCache.keys.max()
+            }
+
+            if let best = bestFrame, best != currentKeyframeIndex {
+                // Sort the frame before switching to it
+                if let targetRenderer = keyframeCache[best] {
+                    await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
                 }
-                
-                let swapTime = Date()
-                // Return old renderer to pool if it exists
-                if let oldRenderer = modelRenderer as? SplatRenderer, oldRenderer !== newSplat {
-                    returnRendererToPool(oldRenderer)
+                currentKeyframeIndex = best
+                nextKeyframeIndex = best
+                interpolationFactor = 0.0
+            }
+        }
+    }
+
+    /// Prefetch frames into cache in background (non-blocking)
+    /// Prevents duplicate loading of the same frame
+    func prefetchFrames(_ frameIndices: [Int]) async {
+        guard sequenceManager != nil else { return }
+
+        for frameIndex in frameIndices {
+            // Check if already cached or currently being loaded
+            loadingLock.lock()
+            let alreadyCached = keyframeCache[frameIndex] != nil
+            let alreadyLoading = framesBeingLoaded.contains(frameIndex)
+            if !alreadyCached && !alreadyLoading {
+                framesBeingLoaded.insert(frameIndex)
+            }
+            loadingLock.unlock()
+
+            // Skip if cached or already loading
+            if alreadyCached || alreadyLoading { continue }
+
+            // Load in background without blocking
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
+                } catch {
+                    // Silently ignore prefetch failures
                 }
-                modelRenderer = newSplat
-                let swapDuration = -swapTime.timeIntervalSinceNow
-                
-                let totalLoadTime = -loadStartTime.timeIntervalSinceNow
-                let totalNavTime = -navigationStartTime.timeIntervalSinceNow
-                
-                Self.log.info("📦 LOAD: \(nextURL.lastPathComponent) (\(manager.currentFrameNumber)/\(manager.frameCount)) | Size: \(String(format: "%.2f", fileSizeMB))MB | Create: \(String(format: "%.3f", rendererCreateDuration))s | Read: \(String(format: "%.3f", readDuration))s | Swap: \(String(format: "%.3f", swapDuration))s | Load: \(String(format: "%.3f", totalLoadTime))s | Nav: \(String(format: "%.3f", totalNavTime))s")
-                
-                // Preload next frame in background
-                Task {
-                    await preloadNextFrame()
-                }
-            } catch {
-                Self.log.error("❌ FAILED: \(nextURL.lastPathComponent) - \(error.localizedDescription)")
+                // Remove from loading set when done
+                self.loadingLock.lock()
+                self.framesBeingLoaded.remove(frameIndex)
+                self.loadingLock.unlock()
             }
         }
     }
@@ -404,6 +503,9 @@ class VisionSceneRenderer {
     }
 
     func renderFrame() {
+        renderCounter += 1
+        let renderNumber = renderCounter
+
         guard let frame = layerRenderer.queryNextFrame() else { return }
 
         frame.startUpdate()
@@ -434,21 +536,67 @@ class VisionSceneRenderer {
 
         let viewports = self.viewports(drawable: drawable, deviceAnchor: deviceAnchor)
 
+        // KEYFRAME INTERPOLATION: Get the cached keyframes for rendering
+        let renderer: SplatRenderer?
+        let currentKeyframe = keyframeCache[currentKeyframeIndex]
+        let nextKeyframe = keyframeCache[nextKeyframeIndex]
+
+        if let current = currentKeyframe, current.splatCount > 0 {
+            // Render directly from the cached keyframe
+            renderer = current
+
+            // Set up interpolation
+            let shouldInterpolate = nextKeyframe != nil && nextKeyframeIndex != currentKeyframeIndex
+            current.useInterpolation = shouldInterpolate
+            current.interpolationFactor = interpolationFactor
+
+            // Bind the next keyframe's buffer for interpolation
+            if let next = nextKeyframe, shouldInterpolate {
+                current.splatBufferNext = next.splatMTLBuffer
+            } else {
+                current.splatBufferNext = nil
+            }
+
+            // Logging removed for performance - was generating ~60 logs/second
+        } else if let model = modelRenderer as? SplatRenderer, model.splatCount > 0 {
+            // Fallback for non-sequence models
+            renderer = model
+        } else {
+            // No valid renderer - skip
+            drawable.encodePresent(commandBuffer: commandBuffer)
+            commandBuffer.commit()
+            frame.endSubmission()
+            return
+        }
+
+        guard let renderer = renderer else {
+            drawable.encodePresent(commandBuffer: commandBuffer)
+            commandBuffer.commit()
+            frame.endSubmission()
+            return
+        }
+
         do {
-            try modelRenderer?.render(viewports: viewports,
+            try renderer.render(viewports: viewports,
                                       colorTexture: drawable.colorTextures[0],
                                       colorStoreAction: .store,
                                       depthTexture: drawable.depthTextures[0],
                                       rasterizationRateMap: drawable.rasterizationRateMaps.first,
                                       renderTargetArrayLength: layerRenderer.configuration.layout == .layered ? drawable.views.count : 1,
                                       to: commandBuffer)
+            // Logging removed for performance
         } catch {
-            Self.log.error("Unable to render scene: \(error.localizedDescription)")
+            Self.log.error("Render failed: \(error.localizedDescription)")
         }
 
         drawable.encodePresent(commandBuffer: commandBuffer)
 
         commandBuffer.commit()
+
+        // Track this command buffer for efficient GPU sync
+        commandBufferLock.lock()
+        lastRenderCommandBuffer = commandBuffer
+        commandBufferLock.unlock()
 
         frame.endSubmission()
     }

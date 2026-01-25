@@ -73,6 +73,34 @@ void decomposeCovariance(float3 cov2D, thread float2 &v1, thread float2 &v2) {
     v2 = eigenvector2 * sqrt(lambda2);
 }
 
+// Linear interpolation between two splats for smooth frame transitions
+// Position: linear interpolation
+// Color: linear interpolation (includes opacity as alpha)
+// Covariance: linear interpolation (approximation - true gsplay uses SLERP+log-space)
+Splat interpolateSplat(Splat s0, Splat s1, float t) {
+    Splat result;
+
+    // Position: linear interpolation
+    result.position = packed_float3(
+        mix(float3(s0.position), float3(s1.position), t)
+    );
+
+    // Color: linear interpolation (includes opacity as alpha)
+    result.color = packed_half4(
+        mix(half4(s0.color), half4(s1.color), half(t))
+    );
+
+    // Covariance: linear interpolation (approximation)
+    result.covA = packed_half3(
+        mix(half3(s0.covA), half3(s1.covA), half(t))
+    );
+    result.covB = packed_half3(
+        mix(half3(s0.covB), half3(s1.covB), half(t))
+    );
+
+    return result;
+}
+
 FragmentIn splatVertex(Splat splat,
                        Uniforms uniforms,
                        uint relativeVertexIndex) {

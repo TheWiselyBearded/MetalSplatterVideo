@@ -37,13 +37,9 @@ public class CompressedPLYSceneReader: SplatSceneReader {
     public init(_ url: URL, allowFallback: Bool = true) throws {
         self.url = url
         self.allowFallback = allowFallback
-        print("[CompressedPLYSceneReader] Initializing for: \(url.lastPathComponent), allowFallback=\(allowFallback)")
         // Only set up fallback reader if fallback is allowed
         if allowFallback {
             self.fallbackReader = try? SplatPLYSceneReader(url)
-            print("[CompressedPLYSceneReader] Fallback reader created: \(fallbackReader != nil)")
-        } else {
-            print("[CompressedPLYSceneReader] Fallback reader disabled")
         }
     }
     
@@ -53,15 +49,11 @@ public class CompressedPLYSceneReader: SplatSceneReader {
     }
     
     public func read(to delegate: any SplatSceneReaderDelegate) {
-        print("[CompressedPLYSceneReader] Reading compressed PLY from: \(url.lastPathComponent)")
-        print("[CompressedPLYSceneReader] allowFallback = \(allowFallback)")
-        
         // Use a wrapper delegate that prevents multiple failure reports
         let safeDelegate = SafeSplatSceneReaderDelegate(original: delegate)
-        
+
         // First, try to read as PLY file with header (for chunked formats from splat-transform)
         // This handles files with "element chunk" and quantized properties in the header
-        print("[CompressedPLYSceneReader] Attempting PLY header-based reader (for chunked formats)...")
         var plyReaderSucceeded = false
         let plyReaderSucceededLock = NSLock()
         
@@ -73,52 +65,37 @@ public class CompressedPLYSceneReader: SplatSceneReader {
             
             let trackingDelegate = TrackingSplatSceneReaderDelegate(
                 original: safeDelegate,
-                onStart: { count in
-                    if let count = count {
-                        print("[CompressedPLYSceneReader] PLY header-based reader started reading \(count) points")
-                    } else {
-                        print("[CompressedPLYSceneReader] PLY header-based reader started reading (count unknown)")
-                    }
-                },
+                onStart: { _ in },
                 onFinish: {
                     plyReaderSucceededLock.lock()
                     plyReaderSucceeded = true
                     plyReaderSucceededLock.unlock()
-                    print("[CompressedPLYSceneReader] PLY header-based reader succeeded!")
                 },
-                onFailure: { error in
-                    print("[CompressedPLYSceneReader] PLY header-based reader failed: \(error?.localizedDescription ?? "unknown")")
-                }
+                onFailure: { _ in }
             )
             
             streamHandler.read(plyReader, to: trackingDelegate) {
                 // Fallback handler - PLY reader failed, will try binary parser after read() returns
-                print("[CompressedPLYSceneReader] PLY header-based reader fallback triggered")
             }
-            
+
             // Check if PLY reader succeeded (read() is synchronous, so this happens after it completes)
             plyReaderSucceededLock.lock()
             let succeeded = plyReaderSucceeded
             plyReaderSucceededLock.unlock()
-            
+
             if succeeded {
                 return
             }
-            
+
             // PLY reader failed, continue to try binary parser
-            print("[CompressedPLYSceneReader] PLY header-based reader failed, trying binary parser...")
-            
+
         } catch {
-            print("[CompressedPLYSceneReader] Failed to create PLY reader: \(error)")
             // Continue to try binary parser
         }
-        
+
         // If PLY reader approach fails, try binary format parser
         do {
-            print("[CompressedPLYSceneReader] Attempting binary format parser...")
             let points = try PlayCanvasCompressedPLYReader.readCompressedPLY(from: url)
-            
-            print("[CompressedPLYSceneReader] Binary parser succeeded! Loaded \(points.count) points")
             
             // Notify delegate
             safeDelegate.didStartReading(withPointCount: UInt32(points.count))
@@ -132,29 +109,19 @@ public class CompressedPLYSceneReader: SplatSceneReader {
             }
             
             safeDelegate.didFinishReading()
-            print("[CompressedPLYSceneReader] Successfully completed reading")
         } catch {
-            print("[CompressedPLYSceneReader] Binary parser also failed: \(error)")
-            print("[CompressedPLYSceneReader] Error type: \(type(of: error))")
-            if let compressedError = error as? CompressedPLYSceneReader.Error {
-                print("[CompressedPLYSceneReader] Compressed error: \(compressedError.localizedDescription)")
-            }
-            
             // If we know this is compressed (allowFallback == false), don't try standard PLY fallback
             // This prevents the fallback from trying to read as standard PLY, which will fail
             if !allowFallback {
-                print("[CompressedPLYSceneReader] Fallback disabled, reporting error")
                 safeDelegate.didFailReading(withError: error)
                 return
             }
-            
+
             // If both compressed approaches fail, try standard PLY reader as last resort
             // (only if fallback is allowed, e.g., for auto-detected compressed files)
-            print("[CompressedPLYSceneReader] Attempting fallback to standard PLY reader...")
             if let fallbackReader = fallbackReader {
                 fallbackReader.read(to: safeDelegate)
             } else {
-                print("[CompressedPLYSceneReader] No fallback reader available")
                 safeDelegate.didFailReading(withError: error)
             }
         }
@@ -183,21 +150,15 @@ private class SafeSplatSceneReaderDelegate: SplatSceneReaderDelegate {
     func didFinishReading() {
         lock.lock()
         defer { lock.unlock() }
-        guard !hasFinished && !hasReportedFailure else {
-            print("[SafeSplatSceneReaderDelegate] Ignoring didFinishReading - already finished or failed")
-            return
-        }
+        guard !hasFinished && !hasReportedFailure else { return }
         hasFinished = true
         original.didFinishReading()
     }
-    
+
     func didFailReading(withError error: Error?) {
         lock.lock()
         defer { lock.unlock() }
-        guard !hasReportedFailure && !hasFinished else {
-            print("[SafeSplatSceneReaderDelegate] Ignoring didFailReading - already reported failure or finished")
-            return
-        }
+        guard !hasReportedFailure && !hasFinished else { return }
         hasReportedFailure = true
         original.didFailReading(withError: error)
     }
@@ -243,8 +204,6 @@ private class TrackingSplatSceneReaderDelegate: SplatSceneReaderDelegate {
         // If we're still in the mapping phase, swallow it so we can try another approach
         if !shouldSwallowFailures {
             original.didFailReading(withError: error)
-        } else {
-            print("[TrackingSplatSceneReaderDelegate] Swallowing failure (will try another approach): \(error?.localizedDescription ?? "unknown")")
         }
     }
 }
@@ -311,22 +270,14 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
             fallbackHandler?()
             return
         }
-        
-        // Log header information for debugging
-        print("[CompressedPLYSceneReaderStream] PLY header has \(header.elements.count) element types:")
-        for (index, element) in header.elements.enumerated() {
-            print("[CompressedPLYSceneReaderStream]   Element \(index): '\(element.name)' with \(element.count) items")
-            print("[CompressedPLYSceneReaderStream]     Properties: \(element.properties.map { "\($0.name): \($0.type)" }.joined(separator: ", "))")
-        }
-        
+
         // Check if this is a packed format (has packed_position, packed_rotation, etc.)
         let hasPackedFormat = header.elements.contains { element in
-            element.name == "vertex" && 
+            element.name == "vertex" &&
             element.properties.contains { $0.name == "packed_position" || $0.name == "packed_rotation" }
         }
-        
+
         if hasPackedFormat {
-            print("[CompressedPLYSceneReaderStream] Detected packed format (packed_* properties)")
             // Try to create packed format mapping
             do {
                 let elementMapping = try PackedElementInputMapping.elementMapping(
@@ -335,10 +286,8 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
                 )
                 self.elementMapping = elementMapping
                 expectedPointCount = header.elements[elementMapping.elementTypeIndex].count
-                print("[CompressedPLYSceneReaderStream] Successfully created packed mapping for element '\(header.elements[elementMapping.elementTypeIndex].name)' with \(expectedPointCount) points")
                 delegate?.didStartReading(withPointCount: expectedPointCount)
             } catch {
-                print("[CompressedPLYSceneReaderStream] Failed to create packed mapping: \(error)")
                 active = false
                 fallbackHandler?()
                 return
@@ -352,12 +301,9 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
                 )
                 self.elementMapping = elementMapping
                 expectedPointCount = header.elements[elementMapping.elementTypeIndex].count
-                print("[CompressedPLYSceneReaderStream] Successfully created mapping for element '\(header.elements[elementMapping.elementTypeIndex].name)' with \(expectedPointCount) points")
                 delegate?.didStartReading(withPointCount: expectedPointCount)
             } catch {
-                // Mapping failed - log why and fall back
-                print("[CompressedPLYSceneReaderStream] Failed to create compressed mapping: \(error)")
-                print("[CompressedPLYSceneReaderStream] This might be a chunked format - will try binary parser")
+                // Mapping failed - fall back
                 active = false
                 fallbackHandler?()
                 return
@@ -383,12 +329,6 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
         do {
             try elementMapping.apply(from: element, to: &reusablePoint, pointIndex: pointCount)
             pointCount += 1
-            
-            // Debug: log first few points to verify dequantization
-            if pointCount <= 5 {
-                print("[CompressedPLYSceneReaderStream] Point \(pointCount): position=\(reusablePoint.position), scale=\(reusablePoint.scale), opacity=\(reusablePoint.opacity)")
-            }
-            
             batchedPoints.append(reusablePoint)
             if batchedPoints.count >= Self.batchSize {
                 flushBatch()
@@ -413,10 +353,9 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
               let maxScaleXIdx = elementHeader.index(forPropertyNamed: "max_scale_x"),
               let minRIdx = elementHeader.index(forPropertyNamed: "min_r"),
               let maxRIdx = elementHeader.index(forPropertyNamed: "max_r") else {
-            print("[CompressedPLYSceneReaderStream] WARNING: Chunk element missing required properties")
             return
         }
-        
+
         // Extract values from element
         guard case .float32(let minX) = element.properties[minXIdx],
               case .float32(let minY) = element.properties[minYIdx],
@@ -428,7 +367,6 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
               case .float32(let maxScaleX) = element.properties[maxScaleXIdx],
               case .float32(let minR) = element.properties[minRIdx],
               case .float32(let maxR) = element.properties[maxRIdx] else {
-            print("[CompressedPLYSceneReaderStream] WARNING: Chunk properties not float32")
             return
         }
         
@@ -485,9 +423,6 @@ extension CompressedPLYSceneReaderStream: PLYReaderDelegate {
         if var packedMapping = elementMapping as? PackedElementInputMapping {
             packedMapping.chunkMetadata = chunkMetadataArray
             elementMapping = packedMapping
-            if chunkMetadataArray.count <= 5 || chunkMetadataArray.count % 100 == 0 {
-                print("[CompressedPLYSceneReaderStream] Stored chunk \(chunkMetadataArray.count) metadata: position [\(chunkMetadata.positionMin)] to [\(chunkMetadata.positionMax)]")
-            }
         }
     }
     
@@ -780,27 +715,18 @@ private struct PackedElementInputMapping: ElementInputMappingProtocol {
         let rotationProp = vertexElement.properties[packedRotationIndex]
         let scaleProp = vertexElement.properties[packedScaleIndex]
         let colorProp = vertexElement.properties[packedColorIndex]
-        
-        print("[PackedElementInputMapping] packed_position type: \(positionProp.type)")
-        print("[PackedElementInputMapping] packed_rotation type: \(rotationProp.type)")
-        print("[PackedElementInputMapping] packed_scale type: \(scaleProp.type)")
-        print("[PackedElementInputMapping] packed_color type: \(colorProp.type)")
-        
+
         // Verify they are primitive uint32 (splat-transform format uses uint32, not lists)
         guard case .primitive(.uint32) = positionProp.type,
               case .primitive(.uint32) = rotationProp.type,
               case .primitive(.uint32) = scaleProp.type,
               case .primitive(.uint32) = colorProp.type else {
-            print("[PackedElementInputMapping] ERROR: packed_* properties must be uint32 primitives, not lists")
             throw CompressedPLYSceneReader.Error.invalidFileStructure("packed_* properties must be uint32, not lists. Found: position=\(positionProp.type), rotation=\(rotationProp.type), scale=\(scaleProp.type), color=\(colorProp.type)")
         }
-        
+
         // Find chunk element for metadata (if present)
         let chunkMetadata: [ChunkMetadata] = []
-        if let chunkElementIndex = header.elements.firstIndex(where: { $0.name == "chunk" }) {
-            print("[PackedElementInputMapping] Found chunk element with \(header.elements[chunkElementIndex].count) chunks")
-            // We'll read chunk metadata when we process chunks
-        }
+        // We'll read chunk metadata when we process chunks
         
         // Check for packed_opacity (may be separate or included in packed_color)
         let packedOpacityIndex = vertexElement.index(forPropertyNamed: "packed_opacity")
@@ -861,7 +787,6 @@ private struct PackedElementInputMapping: ElementInputMappingProtocol {
                 z: dequantizeUInt16(z, min: chunkBounds.positionMin.z, max: chunkBounds.positionMax.z, maxValue: 2047)
             )
         } else {
-            print("[PackedElementInputMapping] ERROR: packed_position type: \(packedPosition)")
             throw CompressedPLYSceneReader.Error.invalidFileStructure("Invalid packed_position format: expected uint32, got \(packedPosition)")
         }
         
@@ -912,7 +837,6 @@ private struct PackedElementInputMapping: ElementInputMappingProtocol {
                 rotation = simd_quatf(ix: quat.x, iy: quat.y, iz: quat.z, r: quat.w).normalized
             }
         } else {
-            print("[PackedElementInputMapping] ERROR: packed_rotation type: \(packedRotation)")
             throw CompressedPLYSceneReader.Error.invalidFileStructure("Invalid packed_rotation format: expected uint32, got \(packedRotation)")
         }
         
@@ -934,7 +858,6 @@ private struct PackedElementInputMapping: ElementInputMappingProtocol {
             // Scale is stored in log space, so we need to exponentiate
             scale = SIMD3<Float>(exp(scaleLog.x), exp(scaleLog.y), exp(scaleLog.z))
         } else {
-            print("[PackedElementInputMapping] ERROR: packed_scale type: \(packedScale)")
             throw CompressedPLYSceneReader.Error.invalidFileStructure("Invalid packed_scale format: expected uint32, got \(packedScale)")
         }
         
@@ -995,11 +918,9 @@ private struct PackedElementInputMapping: ElementInputMappingProtocol {
                         z: (rgb.z - 0.5) * INV_SH_C0
                     )
                 } else {
-                    print("[PackedElementInputMapping] ERROR: packed_color type: \(packedColor)")
                     throw CompressedPLYSceneReader.Error.invalidFileStructure("Invalid packed_color format: expected uint32, got \(packedColor)")
                 }
             } else {
-                print("[PackedElementInputMapping] ERROR: packed_color type: \(packedColor)")
                 throw CompressedPLYSceneReader.Error.invalidFileStructure("Invalid packed_color format: expected uint32, got \(packedColor)")
             }
         }
