@@ -51,6 +51,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     private var framesBeingLoaded: Set<Int> = []
     private let loadingLock = NSLock()
 
+    // Cache synchronization - protects keyframeCache and keyframeLRU from concurrent access
+    private let cacheLock = NSLock()
+
     // GPU synchronization
     private let gpuSyncQueue = DispatchQueue(label: "com.metalsplatter.gpuSync", qos: .userInitiated)
     private var lastRenderCommandBuffer: MTLCommandBuffer?
@@ -104,7 +107,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             nextKeyframeIndex = 0
             interpolationFactor = 0.0
             frameReady = true
+            cacheLock.lock()
             modelRenderer = keyframeCache[0]
+            cacheLock.unlock()
 
             // Register for keyboard navigation
             Task { @MainActor in
@@ -123,7 +128,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             nextKeyframeIndex = 0
             interpolationFactor = 0.0
             frameReady = true
+            cacheLock.lock()
             modelRenderer = keyframeCache[0]
+            cacheLock.unlock()
 
             // Register for keyboard navigation
             Task { @MainActor in
@@ -143,11 +150,13 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     
     private func stopSequence() {
         sequenceManager = nil
+        cacheLock.lock()
         keyframeCache.removeAll()
         keyframeLRU.removeAll()
         currentKeyframeIndex = 0
         nextKeyframeIndex = 0
         interpolationFactor = 0.0
+        cacheLock.unlock()
         frameReady = false
     }
 
@@ -155,20 +164,23 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     private func loadKeyframeIntoCache(frameIndex: Int) async throws {
         guard let manager = sequenceManager else { return }
 
-        // Check if already cached
+        // Check if already cached (with lock)
+        cacheLock.lock()
         if keyframeCache[frameIndex] != nil {
             // Update LRU: move to end (most recently used)
             keyframeLRU.removeAll { $0 == frameIndex }
             keyframeLRU.append(frameIndex)
+            cacheLock.unlock()
             return
         }
 
-        // Evict oldest if cache is full
+        // Evict oldest if cache is full (still holding lock)
         if keyframeCache.count >= maxKeyframeCacheSize {
             evictOldestKeyframe()
         }
+        cacheLock.unlock()
 
-        // Create new renderer for this keyframe
+        // Create new renderer for this keyframe (outside lock - expensive operation)
         let renderer = try SplatRenderer(device: device,
                                         colorFormat: metalKitView.colorPixelFormat,
                                         depthFormat: metalKitView.depthStencilPixelFormat,
@@ -188,11 +200,14 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
 
         try await renderer.read(from: url)
 
-        // Add to cache
+        // Add to cache (with lock)
+        cacheLock.lock()
         keyframeCache[frameIndex] = renderer
         keyframeLRU.append(frameIndex)
+        let cacheCount = keyframeCache.count
+        cacheLock.unlock()
 
-        Self.log.info("✅ Cached keyframe \(frameIndex) (\(renderer.splatCount) points) | Cache size: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
+        Self.log.info("✅ Cached keyframe \(frameIndex) (\(renderer.splatCount) points) | Cache size: \(cacheCount)/\(self.maxKeyframeCacheSize)")
     }
 
     /// Evict the oldest keyframe from the cache
@@ -247,39 +262,56 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         let navigationStartTime = Date()
         let frameCount = manager.frameCount
 
-        // Calculate target frame index
+        // Calculate target frame index (read current index with lock)
+        cacheLock.lock()
+        let currentIdx = currentKeyframeIndex
+        cacheLock.unlock()
+
         let targetFrameIndex: Int
         if forward {
-            targetFrameIndex = (currentKeyframeIndex + 1) % frameCount
+            targetFrameIndex = (currentIdx + 1) % frameCount
         } else {
-            targetFrameIndex = (currentKeyframeIndex - 1 + frameCount) % frameCount
+            targetFrameIndex = (currentIdx - 1 + frameCount) % frameCount
         }
 
-        Self.log.info("🔄 NAVIGATION: Frame \(currentKeyframeIndex + 1) → \(targetFrameIndex + 1)/\(frameCount)")
+        Self.log.info("🔄 NAVIGATION: Frame \(currentIdx + 1) → \(targetFrameIndex + 1)/\(frameCount)")
 
         do {
-            // Load target keyframe if not cached
-            if keyframeCache[targetFrameIndex] == nil {
+            // Load target keyframe if not cached (check with lock)
+            cacheLock.lock()
+            let targetCached = keyframeCache[targetFrameIndex] != nil
+            cacheLock.unlock()
+
+            if !targetCached {
                 Self.log.info("⏳ Loading keyframe \(targetFrameIndex)...")
                 try await loadKeyframeIntoCache(frameIndex: targetFrameIndex)
             }
 
-            // Get current camera position from the active keyframe for sorting
-            let currentRenderer = keyframeCache[currentKeyframeIndex]
+            // Get current camera position from the active keyframe for sorting (with lock)
+            cacheLock.lock()
+            let currentRenderer = keyframeCache[currentIdx]
+            let targetRenderer = keyframeCache[targetFrameIndex]
+            cacheLock.unlock()
+
             let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
             let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
 
             // Sort the target keyframe for current camera position BEFORE switching
             // This prevents flickering from unsorted splats on first render
-            if let targetRenderer = keyframeCache[targetFrameIndex] {
-                await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            if let target = targetRenderer {
+                await target.sortForCamera(position: cameraPosition, forward: cameraForward)
             }
 
             // Also prefetch the next frame for smooth playback
             let prefetchIndex = forward
                 ? (targetFrameIndex + 1) % frameCount
                 : (targetFrameIndex - 1 + frameCount) % frameCount
-            if keyframeCache[prefetchIndex] == nil {
+
+            cacheLock.lock()
+            let prefetchCached = keyframeCache[prefetchIndex] != nil
+            cacheLock.unlock()
+
+            if !prefetchCached {
                 // Load in background without blocking
                 Task {
                     do {
@@ -307,7 +339,10 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             frameReady = true
 
             let totalNavTime = -navigationStartTime.timeIntervalSinceNow
-            Self.log.info("✅ NAVIGATION COMPLETE: Frame \(targetFrameIndex + 1)/\(frameCount) | Time: \(String(format: "%.3f", totalNavTime))s | Cache: \(self.keyframeCache.count)/\(self.maxKeyframeCacheSize)")
+            cacheLock.lock()
+            let cacheCount = keyframeCache.count
+            cacheLock.unlock()
+            Self.log.info("✅ NAVIGATION COMPLETE: Frame \(targetFrameIndex + 1)/\(frameCount) | Time: \(String(format: "%.3f", totalNavTime))s | Cache: \(cacheCount)/\(self.maxKeyframeCacheSize)")
         } catch {
             Self.log.error("❌ NAVIGATION FAILED: \(error.localizedDescription)")
         }
@@ -321,23 +356,28 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     func setInterpolation(lowerFrame: Int, upperFrame: Int, t: Float) async {
         guard sequenceManager != nil else { return }
 
+        // Take snapshot of cache state (with lock for thread safety)
+        cacheLock.lock()
         let lowerCached = keyframeCache[lowerFrame] != nil
         let upperCached = keyframeCache[upperFrame] != nil
+        let currentRenderer = keyframeCache[currentKeyframeIndex]
+        let lowerRenderer = keyframeCache[lowerFrame]
+        let cachedKeys = Array(keyframeCache.keys)
+        let currentIdx = currentKeyframeIndex
+        cacheLock.unlock()
+
+        let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
+        let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
 
         // Trigger prefetch for uncached frames (non-blocking background load)
         if !lowerCached || !upperCached {
             await prefetchFrames([lowerFrame, upperFrame])
         }
 
-        // Get current camera position for sorting new frames
-        let currentRenderer = keyframeCache[currentKeyframeIndex]
-        let cameraPosition = currentRenderer?.cameraWorldPosition ?? SIMD3<Float>(0, 0, -5)
-        let cameraForward = currentRenderer?.cameraWorldForward ?? SIMD3<Float>(0, 0, 1)
-
         // Update state based on what's available
         if lowerCached {
             // Sort the frame if we're switching to a different one
-            if lowerFrame != currentKeyframeIndex, let targetRenderer = keyframeCache[lowerFrame] {
+            if lowerFrame != currentIdx, let targetRenderer = lowerRenderer {
                 await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
             }
             currentKeyframeIndex = lowerFrame
@@ -354,7 +394,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             // Neither requested frame is cached - find the best available cached frame
             // This ensures playback shows progress even when loading can't keep up
             var bestFrame: Int? = nil
-            for cachedFrame in keyframeCache.keys {
+            for cachedFrame in cachedKeys {
                 // Prefer highest cached frame <= lowerFrame (closest to target without going past)
                 if cachedFrame <= lowerFrame {
                     if bestFrame == nil || cachedFrame > bestFrame! {
@@ -364,13 +404,16 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             }
             // If no frame <= lowerFrame is cached, use highest cached frame as fallback
             if bestFrame == nil {
-                bestFrame = keyframeCache.keys.max()
+                bestFrame = cachedKeys.max()
             }
 
-            if let best = bestFrame, best != currentKeyframeIndex {
-                // Sort the frame before switching to it
-                if let targetRenderer = keyframeCache[best] {
-                    await targetRenderer.sortForCamera(position: cameraPosition, forward: cameraForward)
+            if let best = bestFrame, best != currentIdx {
+                // Sort the frame before switching to it (get renderer with lock)
+                cacheLock.lock()
+                let targetRenderer = keyframeCache[best]
+                cacheLock.unlock()
+                if let target = targetRenderer {
+                    await target.sortForCamera(position: cameraPosition, forward: cameraForward)
                 }
                 currentKeyframeIndex = best
                 nextKeyframeIndex = best
@@ -385,9 +428,13 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         guard sequenceManager != nil else { return }
 
         for frameIndex in frameIndices {
-            // Check if already cached or currently being loaded
-            loadingLock.lock()
+            // Check if already cached (with cache lock)
+            cacheLock.lock()
             let alreadyCached = keyframeCache[frameIndex] != nil
+            cacheLock.unlock()
+
+            // Check if already being loaded (with loading lock)
+            loadingLock.lock()
             let alreadyLoading = framesBeingLoaded.contains(frameIndex)
             if !alreadyCached && !alreadyLoading {
                 framesBeingLoaded.insert(frameIndex)
@@ -473,19 +520,24 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
 
         updateRotation()
 
-        // KEYFRAME INTERPOLATION: Get the cached keyframes for rendering
+        // KEYFRAME INTERPOLATION: Get the cached keyframes for rendering (with lock for thread safety)
         let renderer: SplatRenderer?
+        cacheLock.lock()
         let currentKeyframe = keyframeCache[currentKeyframeIndex]
         let nextKeyframe = keyframeCache[nextKeyframeIndex]
+        let currentIdx = currentKeyframeIndex
+        let nextIdx = nextKeyframeIndex
+        let interpFactor = interpolationFactor
+        cacheLock.unlock()
 
         if let current = currentKeyframe, current.splatCount > 0 {
-            // Set up interpolation
-            let shouldInterpolate = nextKeyframe != nil && nextKeyframeIndex != currentKeyframeIndex
+            // Set up interpolation (using captured values for consistency)
+            let shouldInterpolate = nextKeyframe != nil && nextIdx != currentIdx
 
             // Use the current keyframe renderer directly
             renderer = current
             current.useInterpolation = shouldInterpolate
-            current.interpolationFactor = interpolationFactor
+            current.interpolationFactor = interpFactor
 
             if let next = nextKeyframe, shouldInterpolate {
                 current.splatBufferNext = next.splatMTLBuffer
