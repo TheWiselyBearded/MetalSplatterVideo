@@ -18,21 +18,21 @@ internal struct PlayCanvasCompressedPLYReader {
         var opacityMax: Float
     }
     
-    /// Read compressed PLY file and convert to SplatScenePoint array
+    /// Read compressed PLY file and convert to SplatScenePoint array (synchronous)
     static func readCompressedPLY(from url: URL) throws -> [SplatScenePoint] {
         guard let inputStream = InputStream(url: url) else {
             throw CompressedPLYSceneReader.Error.cannotOpenSource(url)
         }
-        
+
         inputStream.open()
         defer { inputStream.close() }
-        
+
         // Read entire file into memory
         var fileData = Data()
         let bufferSize = 1024 * 1024 // 1MB chunks
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
-        
+
         while inputStream.hasBytesAvailable {
             let bytesRead = inputStream.read(buffer, maxLength: bufferSize)
             if bytesRead <= 0 {
@@ -40,11 +40,28 @@ internal struct PlayCanvasCompressedPLYReader {
             }
             fileData.append(buffer, count: bytesRead)
         }
-        
+
         guard fileData.count > 0 else {
             throw CompressedPLYSceneReader.Error.invalidFileStructure("File is empty")
         }
-        
+
+        return try parseCompressedPLYData(fileData)
+    }
+
+    /// Read compressed PLY file asynchronously (non-blocking I/O).
+    /// Uses memory-mapped file reading to avoid blocking the cooperative thread pool.
+    static func readCompressedPLYAsync(from url: URL) async throws -> [SplatScenePoint] {
+        // Read file data on a detached task (doesn't block cooperative pool)
+        // Using .mappedIfSafe allows the OS to memory-map the file for efficient access
+        let fileData = try await Task.detached(priority: .utility) {
+            try Data(contentsOf: url, options: .mappedIfSafe)
+        }.value
+
+        guard fileData.count > 0 else {
+            throw CompressedPLYSceneReader.Error.invalidFileStructure("File is empty")
+        }
+
+        // Parse data (CPU-bound, but happens after I/O completes)
         return try parseCompressedPLYData(fileData)
     }
     

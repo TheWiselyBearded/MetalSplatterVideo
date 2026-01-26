@@ -26,4 +26,14 @@ public class AutodetectSceneReader: SplatSceneReader {
     public func read(to delegate: any SplatSceneReaderDelegate) {
         reader.read(to: delegate)
     }
+
+    /// Read points asynchronously (non-blocking I/O for supported formats).
+    /// Uses async I/O for CompressedPLYSceneReader to avoid blocking cooperative thread pool.
+    public func readPointsAsync() async throws -> [SplatScenePoint]? {
+        if let compressedReader = reader as? CompressedPLYSceneReader {
+            return try await compressedReader.readPointsAsync()
+        }
+        // Return nil to indicate async reading not available - caller should use delegate pattern
+        return nil
+    }
 }

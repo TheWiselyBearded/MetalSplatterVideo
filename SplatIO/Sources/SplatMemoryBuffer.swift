@@ -34,6 +34,20 @@ public struct SplatMemoryBuffer {
 
     /** Replace the content of points with the content read from the given SplatSceneReader. */
     mutating public func read(from reader: SplatSceneReader) async throws {
+        // Use async path for CompressedPLYSceneReader to avoid blocking cooperative thread pool
+        if let compressedReader = reader as? CompressedPLYSceneReader {
+            points = try await compressedReader.readPointsAsync()
+            return
+        }
+
+        // Use async path via AutodetectSceneReader if underlying reader supports it
+        if let autoReader = reader as? AutodetectSceneReader,
+           let asyncPoints = try await autoReader.readPointsAsync() {
+            points = asyncPoints
+            return
+        }
+
+        // Fall back to delegate-based reading for other reader types
         points = try await withCheckedThrowingContinuation { continuation in
             reader.read(to: BufferReader(continuation: continuation))
         }

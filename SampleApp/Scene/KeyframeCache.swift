@@ -38,11 +38,15 @@ actor KeyframeCache {
         return cache[index] != nil
     }
 
-    /// Add a renderer to the cache, evicting oldest if needed
-    func set(_ index: Int, renderer: SplatRenderer) {
+    /// Add a renderer to the cache, evicting oldest if needed.
+    /// Returns any evicted renderer so caller can return it to the pool.
+    @discardableResult
+    func set(_ index: Int, renderer: SplatRenderer) -> SplatRenderer? {
+        var evictedRenderer: SplatRenderer? = nil
+
         // Evict if cache is full and this is a new entry
         if cache.count >= maxSize && cache[index] == nil {
-            evictOldest(protecting: Set([_currentIndex, _nextIndex]))
+            evictedRenderer = evictOldest(protecting: Set([_currentIndex, _nextIndex]))
         }
 
         // Update LRU: move to end (most recently used)
@@ -53,6 +57,8 @@ actor KeyframeCache {
         cache[index] = renderer
 
         Self.log.info("✅ Cached keyframe \(index) (\(renderer.splatCount) points) | Cache size: \(self.cache.count)/\(self.maxSize)")
+
+        return evictedRenderer
     }
 
     /// Touch a cache entry to mark it as recently used
@@ -72,8 +78,10 @@ actor KeyframeCache {
         return cache.count
     }
 
-    /// Clear all cached keyframes
-    func clear() {
+    /// Clear all cached keyframes.
+    /// Returns all cached renderers so they can be returned to the pool.
+    func clear() -> [SplatRenderer] {
+        let renderers = Array(cache.values)
         cache.removeAll()
         lru.removeAll()
         prefetchQueue.removeAll()
@@ -81,7 +89,8 @@ actor KeyframeCache {
         _currentIndex = 0
         _nextIndex = 0
         _interpolationFactor = 0.0
-        Self.log.info("🗑️ Cache cleared")
+        Self.log.info("🗑️ Cache cleared, returning \(renderers.count) renderers")
+        return renderers
     }
 
     // MARK: - Serial Prefetch Queue Management
@@ -189,23 +198,26 @@ actor KeyframeCache {
 
     // MARK: - Private Helpers
 
-    private func evictOldest(protecting protectedIndices: Set<Int>) {
-        guard !lru.isEmpty else { return }
+    /// Evict the oldest unprotected frame from the cache.
+    /// Returns the evicted renderer so it can be returned to the pool.
+    private func evictOldest(protecting protectedIndices: Set<Int>) -> SplatRenderer? {
+        guard !lru.isEmpty else { return nil }
 
         // Find oldest unprotected frame
         for (i, frameIndex) in lru.enumerated() {
             if !protectedIndices.contains(frameIndex) {
                 lru.remove(at: i)
-                cache.removeValue(forKey: frameIndex)
+                let evicted = cache.removeValue(forKey: frameIndex)
                 Self.log.info("🗑️ Evicted keyframe \(frameIndex) from cache | Cache size: \(self.cache.count)/\(self.maxSize)")
-                return
+                return evicted
             }
         }
 
         // If all frames are protected, evict the oldest anyway
         let oldestIndex = lru.removeFirst()
-        cache.removeValue(forKey: oldestIndex)
+        let evicted = cache.removeValue(forKey: oldestIndex)
         Self.log.warning("⚠️ Force-evicted protected keyframe \(oldestIndex)")
+        return evicted
     }
 }
 

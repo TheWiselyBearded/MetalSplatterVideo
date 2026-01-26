@@ -235,10 +235,22 @@ public class SplatRenderer {
     }
 
     public func reset() {
+        // Clear splat data (keep buffer capacity for reuse)
         splatBuffer.count = 0
-        // Don't call setCapacity(0) - it silently fails and doesn't help
-        // Just clear the count, buffer will be reused when we add new points
-        // The buffer capacity remains, so we can reuse it for the next frame
+        splatBufferPrime.count = 0
+
+        // Clear sorting state (keep capacity for reuse)
+        orderAndDepthTempSort.removeAll(keepingCapacity: true)
+        sorting = false
+
+        // Reset interpolation state
+        splatBufferNext = nil
+        interpolationFactor = 0.0
+        useInterpolation = false
+
+        // Reset camera state
+        cameraWorldPosition = .zero
+        cameraWorldForward = SIMD3<Float>(x: 0, y: 0, z: -1)
     }
     
     public func resetAndPrepareForNewFrame(expectedPointCount: Int = 0) {

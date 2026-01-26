@@ -126,6 +126,107 @@ public class CompressedPLYSceneReader: SplatSceneReader {
             }
         }
     }
+
+    /// Read compressed PLY file asynchronously (non-blocking I/O).
+    /// Returns points directly without delegate pattern.
+    /// Prefer this method for async contexts to avoid blocking the cooperative thread pool.
+    public func readPointsAsync() async throws -> [SplatScenePoint] {
+        // Use detached task for file I/O to avoid blocking cooperative thread pool
+        // This preserves the proper format detection logic from the sync path
+        return try await Task.detached(priority: .utility) { [url, allowFallback] in
+            // First, try PLY reader with chunk support (for splat-transform files)
+            do {
+                let plyReader = try PLYReader(url)
+
+                let streamHandler = CompressedPLYSceneReaderStream(
+                    quantizationRanges: CompressedPLYDecompressor.QuantizationRanges.default
+                )
+
+                // Use a simple collecting delegate
+                class PointCollector: SplatSceneReaderDelegate {
+                    var points: [SplatScenePoint] = []
+                    var error: Swift.Error?
+                    var finished = false
+
+                    func didStartReading(withPointCount pointCount: UInt32?) {
+                        if let count = pointCount {
+                            points.reserveCapacity(Int(count))
+                        }
+                    }
+
+                    func didRead(points: [SplatScenePoint]) {
+                        self.points.append(contentsOf: points)
+                    }
+
+                    func didFinishReading() {
+                        finished = true
+                    }
+
+                    func didFailReading(withError error: Swift.Error?) {
+                        self.error = error
+                    }
+                }
+
+                let collector = PointCollector()
+
+                streamHandler.read(plyReader, to: collector) {
+                    // Fallback called - PLY reader failed
+                }
+
+                if collector.finished && collector.error == nil && !collector.points.isEmpty {
+                    return collector.points
+                }
+
+                // PLY reader didn't produce points, fall through to binary parser
+            } catch {
+                // PLY reader failed, continue to binary parser
+            }
+
+            // Try binary format parser (PlayCanvas format)
+            do {
+                return try PlayCanvasCompressedPLYReader.readCompressedPLY(from: url)
+            } catch let binaryError {
+                if !allowFallback {
+                    throw binaryError
+                }
+
+                // Try standard PLY reader as last resort
+                let fallbackReader = try? SplatPLYSceneReader(url)
+                if let reader = fallbackReader {
+                    class FallbackCollector: SplatSceneReaderDelegate {
+                        var points: [SplatScenePoint] = []
+                        var error: Swift.Error?
+
+                        func didStartReading(withPointCount pointCount: UInt32?) {
+                            if let count = pointCount {
+                                points.reserveCapacity(Int(count))
+                            }
+                        }
+
+                        func didRead(points: [SplatScenePoint]) {
+                            self.points.append(contentsOf: points)
+                        }
+
+                        func didFinishReading() {}
+
+                        func didFailReading(withError error: Swift.Error?) {
+                            self.error = error
+                        }
+                    }
+
+                    let collector = FallbackCollector()
+                    reader.read(to: collector)
+
+                    if let error = collector.error {
+                        throw error
+                    }
+                    return collector.points
+                }
+
+                throw binaryError
+            }
+        }.value
+    }
 }
 
 /// Safe delegate wrapper that ensures didFailReading is only called once

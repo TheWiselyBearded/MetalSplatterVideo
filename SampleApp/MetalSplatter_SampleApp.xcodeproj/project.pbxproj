@@ -29,6 +29,7 @@
 		F51712F42EFDBB3400ADE06F /* SequenceControlView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */; };
 		F51712F62EFDBDB000ADE06F /* SequenceWindowOpener.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */; };
 		F51712F72EFDC00000ADE06F /* KeyframeCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F82EFDC00000ADE06F /* KeyframeCache.swift */; };
+		F5D83EE02F26F16600ECA7B8 /* SplatRendererPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5D83EDF2F26F16600ECA7B8 /* SplatRendererPool.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -52,6 +53,7 @@
 		F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequenceControlView.swift; sourceTree = "<group>"; };
 		F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequenceWindowOpener.swift; sourceTree = "<group>"; };
 		F51712F82EFDC00000ADE06F /* KeyframeCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeCache.swift; sourceTree = "<group>"; };
+		F5D83EDF2F26F16600ECA7B8 /* SplatRendererPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplatRendererPool.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -84,6 +86,7 @@
 		610347E02B468A0000693CE3 /* Scene */ = {
 			isa = PBXGroup;
 			children = (
+				F5D83EDF2F26F16600ECA7B8 /* SplatRendererPool.swift */,
 				F51712F82EFDC00000ADE06F /* KeyframeCache.swift */,
 				F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */,
 				F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */,
@@ -228,6 +231,7 @@
 				610347DB2B46875700693CE3 /* VisionSceneRenderer.swift in Sources */,
 				610347D92B46864500693CE3 /* SampleApp.swift in Sources */,
 				61791E102B41688000302B57 /* MetalKitSceneRenderer.swift in Sources */,
+				F5D83EE02F26F16600ECA7B8 /* SplatRendererPool.swift in Sources */,
 				F51712F42EFDBB3400ADE06F /* SequenceControlView.swift in Sources */,
 				61791DE02B4154FB00302B57 /* SplatRenderer+ModelRenderer.swift in Sources */,
 				61791DE82B4154FB00302B57 /* ModelRenderer.swift in Sources */,

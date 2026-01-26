@@ -35,6 +35,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     // Increased cache size from 4 to 8 for better buffering during playback
     private let keyframeCache = KeyframeCache(maxSize: 8)
 
+    // Renderer pool - reuses SplatRenderer objects to avoid allocation overhead
+    private var rendererPool: SplatRendererPool?
+
     // Serial prefetch worker - loads ONE frame at a time (fixes 672% CPU spike from unbounded Task spawning)
     private var prefetchWorkerTask: Task<Void, Never>?
 
@@ -99,6 +102,19 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             let manager = try SplatSequenceManager(directoryURL: directoryURL)
             self.sequenceManager = manager
 
+            // Initialize renderer pool for buffer reuse
+            let pool = SplatRendererPool(
+                device: device,
+                colorFormat: metalKitView.colorPixelFormat,
+                depthFormat: metalKitView.depthStencilPixelFormat,
+                sampleCount: metalKitView.sampleCount,
+                maxViewCount: 1,
+                maxSimultaneousRenders: Constants.maxSimultaneousRenders,
+                maxPoolSize: 10
+            )
+            self.rendererPool = pool
+            try await pool.prewarm(count: 4)
+
             // Load the first keyframe into cache
             try await loadKeyframeIntoCache(frameIndex: 0)
 
@@ -121,6 +137,19 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             // Force compressed format - skip detection
             let manager = try SplatSequenceManager(directoryURL: directoryURL, forceCompressedFormat: true)
             self.sequenceManager = manager
+
+            // Initialize renderer pool for buffer reuse
+            let pool = SplatRendererPool(
+                device: device,
+                colorFormat: metalKitView.colorPixelFormat,
+                depthFormat: metalKitView.depthStencilPixelFormat,
+                sampleCount: metalKitView.sampleCount,
+                maxViewCount: 1,
+                maxSimultaneousRenders: Constants.maxSimultaneousRenders,
+                maxPoolSize: 10
+            )
+            self.rendererPool = pool
+            try await pool.prewarm(count: 4)
 
             // Load the first keyframe into cache
             try await loadKeyframeIntoCache(frameIndex: 0)
@@ -158,10 +187,22 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         prefetchWorkerTask = nil
 
         sequenceManager = nil
-        // Clear actor cache asynchronously
+
+        // Clear actor cache and return renderers to pool, then clear pool
+        let pool = rendererPool
         Task {
-            await keyframeCache.clear()
+            // Return all cached renderers to pool first
+            let renderers = await keyframeCache.clear()
+            if let pool = pool {
+                for renderer in renderers {
+                    await pool.release(renderer)
+                }
+            }
+            // Then clear the pool itself
+            await pool?.clear()
         }
+        rendererPool = nil
+
         // Reset local render state
         renderSnapshot = RenderSnapshot()
         currentKeyframeIndex = 0
@@ -214,13 +255,19 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        // Create new renderer for this keyframe (outside actor - expensive operation)
-        let renderer = try SplatRenderer(device: device,
+        // Get renderer from pool or create new (pool eliminates allocation overhead)
+        let renderer: SplatRenderer
+        if let pool = rendererPool {
+            renderer = try await pool.acquire()
+        } else {
+            // Fallback for non-pooled mode
+            renderer = try SplatRenderer(device: device,
                                         colorFormat: metalKitView.colorPixelFormat,
                                         depthFormat: metalKitView.depthStencilPixelFormat,
                                         sampleCount: metalKitView.sampleCount,
                                         maxViewCount: 1,
                                         maxSimultaneousRenders: Constants.maxSimultaneousRenders)
+        }
 
         // Get the URL for this frame
         let allURLs = manager.allFileURLs
@@ -241,7 +288,10 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         await renderer.sortForCamera(position: cameraPos, forward: cameraFwd)
 
         // Add to cache (async-safe - actor handles eviction internally)
-        await keyframeCache.set(frameIndex, renderer: renderer)
+        // Release any evicted renderer back to the pool for reuse
+        if let evicted = await keyframeCache.set(frameIndex, renderer: renderer) {
+            await rendererPool?.release(evicted)
+        }
     }
 
     /// Light-weight GPU sync for interpolation state changes
