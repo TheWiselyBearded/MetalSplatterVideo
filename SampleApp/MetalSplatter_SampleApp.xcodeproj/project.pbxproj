@@ -28,6 +28,7 @@
 		F51712F02EFDBA3C00ADE06F /* SequenceNavigationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712EF2EFDBA3C00ADE06F /* SequenceNavigationManager.swift */; };
 		F51712F42EFDBB3400ADE06F /* SequenceControlView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */; };
 		F51712F62EFDBDB000ADE06F /* SequenceWindowOpener.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */; };
+		F51712F72EFDC00000ADE06F /* KeyframeCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51712F82EFDC00000ADE06F /* KeyframeCache.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -50,6 +51,7 @@
 		F51712EF2EFDBA3C00ADE06F /* SequenceNavigationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequenceNavigationManager.swift; sourceTree = "<group>"; };
 		F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequenceControlView.swift; sourceTree = "<group>"; };
 		F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequenceWindowOpener.swift; sourceTree = "<group>"; };
+		F51712F82EFDC00000ADE06F /* KeyframeCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeCache.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -82,6 +84,7 @@
 		610347E02B468A0000693CE3 /* Scene */ = {
 			isa = PBXGroup;
 			children = (
+				F51712F82EFDC00000ADE06F /* KeyframeCache.swift */,
 				F51712F52EFDBDB000ADE06F /* SequenceWindowOpener.swift */,
 				F51712F22EFDBB3400ADE06F /* SequenceControlView.swift */,
 				F51712EF2EFDBA3C00ADE06F /* SequenceNavigationManager.swift */,
@@ -217,6 +220,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F51712F72EFDC00000ADE06F /* KeyframeCache.swift in Sources */,
 				61791DE22B4154FB00302B57 /* ModelIdentifier.swift in Sources */,
 				610347DA2B46874500693CE3 /* ContentView.swift in Sources */,
 				61791DE42B4154FB00302B57 /* SampleBoxRenderer+ModelRenderer.swift in Sources */,

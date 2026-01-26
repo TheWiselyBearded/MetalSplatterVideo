@@ -14,6 +14,7 @@ protocol SequenceNavigable {
     func navigateSequenceFrame(forward: Bool) async
     func setInterpolation(lowerFrame: Int, upperFrame: Int, t: Float) async
     func prefetchFrames(_ frameIndices: [Int]) async
+    func hasEnoughBuffer(currentFrame: Int) async -> Bool  // For backpressure
     var sequenceFrameCount: Int { get }
     var currentFrame: Int { get }
 }
@@ -144,6 +145,7 @@ class SequenceNavigationManager: ObservableObject {
     }
 
     /// Continuous time-based playback with smooth interpolation (gsplay-style)
+    /// Uses BACKPRESSURE to prevent unbounded task spawning that caused 672% CPU spike.
     private func runContinuousPlayback(renderer: SequenceNavigable, frameCount: Int) async {
         Self.log.info("🎬 Starting continuous playback: \(frameCount) frames at \(self.playbackFPS) FPS")
 
@@ -174,10 +176,14 @@ class SequenceNavigationManager: ObservableObject {
             // Set interpolation state on the renderer (non-blocking)
             await renderer.setInterpolation(lowerFrame: lowerFrame, upperFrame: upperFrame, t: t)
 
-            // Prefetch frames ahead in background (look-ahead prefetching)
-            let prefetch1 = (upperFrame + 1) % frameCount
-            let prefetch2 = (prefetch1 + 1) % frameCount
-            await renderer.prefetchFrames([prefetch1, prefetch2])
+            // BACKPRESSURE: Only request prefetch if buffer isn't full
+            // This prevents the unbounded task spawning that caused 672% CPU spike
+            let hasBuffer = await renderer.hasEnoughBuffer(currentFrame: lowerFrame)
+            if !hasBuffer {
+                let prefetch1 = (upperFrame + 1) % frameCount
+                let prefetch2 = (prefetch1 + 1) % frameCount
+                await renderer.prefetchFrames([prefetch1, prefetch2])
+            }
 
             // Wait for next update cycle
             try? await Task.sleep(nanoseconds: updateInterval)
