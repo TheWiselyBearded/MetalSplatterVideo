@@ -11,10 +11,11 @@ actor KeyframeCache {
     private var lru: [Int] = []  // LRU order: oldest first
     private let maxSize: Int
 
-    // SERIAL PREFETCH QUEUE - prevents unbounded task spawning
-    // This is the key fix for the 672% CPU spike
+    // PARALLEL PREFETCH QUEUE - allows controlled concurrent loading
+    // Still prevents unbounded task spawning (the key fix for 672% CPU spike)
     private var prefetchQueue: [Int] = []
-    private var isLoadingFrame: Bool = false
+    private var loadingFrames: Set<Int> = []  // Frames currently being loaded
+    private let maxConcurrentLoads = 2  // Allow 2 frames to load in parallel
     private let maxQueueSize = 8  // Backpressure: don't queue more than this
 
     // Render state - updated atomically, read by sync render loop
@@ -85,7 +86,7 @@ actor KeyframeCache {
         cache.removeAll()
         lru.removeAll()
         prefetchQueue.removeAll()
-        isLoadingFrame = false
+        loadingFrames.removeAll()
         _currentIndex = 0
         _nextIndex = 0
         _interpolationFactor = 0.0
@@ -102,6 +103,9 @@ actor KeyframeCache {
         // Skip if already cached
         if cache[frameIndex] != nil { return false }
 
+        // Skip if already being loaded
+        if loadingFrames.contains(frameIndex) { return false }
+
         // Skip if already in queue
         if prefetchQueue.contains(frameIndex) { return false }
 
@@ -113,25 +117,28 @@ actor KeyframeCache {
         return true
     }
 
-    /// Get next frame to load. Returns nil if queue empty or already loading.
-    /// Sets isLoadingFrame to true - caller MUST call finishLoading() when done.
+    /// Get next frame to load. Returns nil if queue empty or at max concurrent loads.
+    /// Adds frame to loadingFrames set - caller MUST call finishLoading(frameIndex:) when done.
     func getNextPrefetch() -> Int? {
-        guard !isLoadingFrame, !prefetchQueue.isEmpty else { return nil }
+        // Check if we can start another load (allow up to maxConcurrentLoads)
+        guard loadingFrames.count < maxConcurrentLoads, !prefetchQueue.isEmpty else { return nil }
 
-        // Double-check the frame isn't already cached (could have been loaded by navigateSequenceFrame)
+        // Double-check the frame isn't already cached or being loaded
         while !prefetchQueue.isEmpty {
             let frameIndex = prefetchQueue.removeFirst()
-            if cache[frameIndex] == nil {
-                isLoadingFrame = true
+            if cache[frameIndex] == nil && !loadingFrames.contains(frameIndex) {
+                loadingFrames.insert(frameIndex)
+                Self.log.debug("🔄 Started loading frame \(frameIndex) | Loading: \(self.loadingFrames.count)/\(self.maxConcurrentLoads)")
                 return frameIndex
             }
         }
         return nil
     }
 
-    /// Mark current load as complete. Must be called after getNextPrefetch().
-    func finishLoading() {
-        isLoadingFrame = false
+    /// Mark a frame load as complete. Must be called after getNextPrefetch().
+    func finishLoading(frameIndex: Int) {
+        loadingFrames.remove(frameIndex)
+        Self.log.debug("✅ Finished loading frame \(frameIndex) | Loading: \(self.loadingFrames.count)/\(self.maxConcurrentLoads)")
     }
 
     /// Check if we have enough frames buffered ahead of currentFrame.

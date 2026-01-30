@@ -38,8 +38,9 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     // Renderer pool - reuses SplatRenderer objects to avoid allocation overhead
     private var rendererPool: SplatRendererPool?
 
-    // Serial prefetch worker - loads ONE frame at a time (fixes 672% CPU spike from unbounded Task spawning)
-    private var prefetchWorkerTask: Task<Void, Never>?
+    // Parallel prefetch workers - allow 2 concurrent frame loads (still prevents unbounded CPU spike)
+    private var prefetchWorkerTasks: [Task<Void, Never>] = []
+    private let numPrefetchWorkers = 2
 
     // Render snapshot - local copies for sync render loop (updated from actor)
     private var renderSnapshot = RenderSnapshot()
@@ -182,9 +183,11 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     }
     
     private func stopSequence() {
-        // Stop prefetch worker first
-        prefetchWorkerTask?.cancel()
-        prefetchWorkerTask = nil
+        // Stop all prefetch workers first
+        for task in prefetchWorkerTasks {
+            task.cancel()
+        }
+        prefetchWorkerTasks.removeAll()
 
         sequenceManager = nil
 
@@ -211,37 +214,47 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         frameReady = false
     }
 
-    /// Start the serial prefetch worker (called once at sequence start)
+    /// Start parallel prefetch workers (called once at sequence start)
     /// This replaces the old unbounded Task.detached spawning that caused 672% CPU spike.
-    /// The worker loads ONE frame at a time from the bounded queue.
+    /// Multiple workers load frames concurrently but with a bounded limit (maxConcurrentLoads).
     private func startPrefetchWorker() {
-        prefetchWorkerTask?.cancel()
-        prefetchWorkerTask = Task.detached(priority: .utility) { [weak self] in
-            Self.log.info("🔄 Prefetch worker started")
-            while !Task.isCancelled {
-                guard let self = self, self.sequenceManager != nil else {
-                    Self.log.info("⏹️ Prefetch worker stopping (no sequence)")
-                    break
+        // Cancel any existing workers
+        for task in prefetchWorkerTasks {
+            task.cancel()
+        }
+        prefetchWorkerTasks.removeAll()
+
+        // Spawn multiple workers
+        for workerIndex in 0..<numPrefetchWorkers {
+            let task = Task.detached(priority: .utility) { [weak self] in
+                Self.log.info("🔄 Prefetch worker \(workerIndex) started")
+
+                while !Task.isCancelled {
+                    guard let self = self, self.sequenceManager != nil else {
+                        break
+                    }
+
+                    // Get next frame from queue (actor handles concurrency)
+                    guard let frameIndex = await self.keyframeCache.getNextPrefetch() else {
+                        // No work - sleep briefly and check again
+                        try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+                        continue
+                    }
+
+                    // Load the frame
+                    do {
+                        try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
+                    } catch {
+                        Self.log.warning("⚠️ Worker \(workerIndex): Prefetch failed for frame \(frameIndex): \(error.localizedDescription)")
+                    }
+
+                    // Mark load complete so next frame can be fetched
+                    await self.keyframeCache.finishLoading(frameIndex: frameIndex)
                 }
 
-                // Get next frame from queue (actor handles concurrency)
-                guard let frameIndex = await self.keyframeCache.getNextPrefetch() else {
-                    // No work - sleep briefly before checking again
-                    try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms
-                    continue
-                }
-
-                // Load the frame (ONE at a time - this is the key to avoiding CPU spike)
-                do {
-                    try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
-                } catch {
-                    Self.log.warning("⚠️ Prefetch failed for frame \(frameIndex): \(error.localizedDescription)")
-                }
-
-                // Mark load complete so next frame can start
-                await self.keyframeCache.finishLoading()
+                Self.log.info("🛑 Prefetch worker \(workerIndex) stopped")
             }
-            Self.log.info("⏹️ Prefetch worker stopped")
+            prefetchWorkerTasks.append(task)
         }
     }
 

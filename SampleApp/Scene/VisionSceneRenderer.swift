@@ -47,8 +47,9 @@ class VisionSceneRenderer {
     // Renderer pool - reuses SplatRenderer objects to avoid allocation overhead
     private var rendererPool: SplatRendererPool?
 
-    // Serial prefetch worker task - loads ONE frame at a time
-    private var prefetchWorkerTask: Task<Void, Never>?
+    // Parallel prefetch worker tasks - allow 2 concurrent frame loads
+    private var prefetchWorkerTasks: [Task<Void, Never>] = []
+    private let numPrefetchWorkers = 2
 
     // Render snapshot - local copies for sync render loop (updated from actor)
     private var renderSnapshot = RenderSnapshot()
@@ -202,9 +203,11 @@ class VisionSceneRenderer {
     }
     
     private func stopSequence() {
-        // Cancel the prefetch worker
-        prefetchWorkerTask?.cancel()
-        prefetchWorkerTask = nil
+        // Cancel all prefetch workers
+        for task in prefetchWorkerTasks {
+            task.cancel()
+        }
+        prefetchWorkerTasks.removeAll()
 
         sequenceManager = nil
 
@@ -473,37 +476,46 @@ class VisionSceneRenderer {
 
     // MARK: - Serial Prefetch System (Fixes 672% CPU Spike)
 
-    /// Start the serial prefetch worker. Called once when sequence starts.
-    /// This single task loads frames ONE at a time, preventing unbounded parallelism.
+    /// Start parallel prefetch workers. Called once when sequence starts.
+    /// Multiple workers allow concurrent frame loading while maintaining backpressure.
     private func startPrefetchWorker() {
-        prefetchWorkerTask?.cancel()
-        prefetchWorkerTask = Task.detached(priority: .utility) { [weak self] in
-            Self.log.info("🔄 Serial prefetch worker started")
+        // Cancel any existing workers
+        for task in prefetchWorkerTasks {
+            task.cancel()
+        }
+        prefetchWorkerTasks.removeAll()
 
-            while !Task.isCancelled {
-                guard let self = self, self.sequenceManager != nil else {
-                    break
+        // Spawn multiple workers
+        for workerIndex in 0..<numPrefetchWorkers {
+            let task = Task.detached(priority: .utility) { [weak self] in
+                Self.log.info("🔄 Prefetch worker \(workerIndex) started")
+
+                while !Task.isCancelled {
+                    guard let self = self, self.sequenceManager != nil else {
+                        break
+                    }
+
+                    // Get next frame from queue (actor handles concurrency)
+                    guard let frameIndex = await self.keyframeCache.getNextPrefetch() else {
+                        // No work - sleep briefly and check again
+                        try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+                        continue
+                    }
+
+                    // Load the frame
+                    do {
+                        try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
+                    } catch {
+                        Self.log.warning("⚠️ Worker \(workerIndex): Prefetch failed for frame \(frameIndex): \(error.localizedDescription)")
+                    }
+
+                    // Mark load complete so next frame can be fetched
+                    await self.keyframeCache.finishLoading(frameIndex: frameIndex)
                 }
 
-                // Get next frame from queue (actor handles concurrency)
-                guard let frameIndex = await self.keyframeCache.getNextPrefetch() else {
-                    // No work - sleep briefly and check again
-                    try? await Task.sleep(nanoseconds: 50_000_000)  // 50ms
-                    continue
-                }
-
-                // Load the frame (ONE at a time - this is the key to preventing CPU spike)
-                do {
-                    try await self.loadKeyframeIntoCache(frameIndex: frameIndex)
-                } catch {
-                    Self.log.warning("⚠️ Prefetch failed for frame \(frameIndex): \(error.localizedDescription)")
-                }
-
-                // Mark load complete so next frame can be fetched
-                await self.keyframeCache.finishLoading()
+                Self.log.info("🛑 Prefetch worker \(workerIndex) stopped")
             }
-
-            Self.log.info("🛑 Serial prefetch worker stopped")
+            prefetchWorkerTasks.append(task)
         }
     }
 
